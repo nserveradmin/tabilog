@@ -1,0 +1,780 @@
+// TabiLog サーバー v2.0
+// Go + SQLite 単一バイナリ。アカウント認証（JWT/bcrypt）、旅行の保存と共有（役割ベース権限）を提供する。
+// フロントエンドは ./web から静的配信し、/api/* を API として処理する（1プロセス構成）。
+package main
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3"
+	"golang.org/x/crypto/bcrypt"
+)
+
+const maxBodyBytes = 12 << 20 // 12MB
+
+type Server struct {
+	db           *sql.DB
+	jwtKey       []byte
+	publicBase   string
+	loginLimiter *rateLimiter
+	regLimiter   *rateLimiter
+}
+
+type ctxKey string
+
+const userIDKey ctxKey = "userID"
+
+/* ---------- ユーティリティ ---------- */
+
+func randomID(prefix string) string {
+	b := make([]byte, 18)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return prefix + base64.RawURLEncoding.EncodeToString(b)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v interface{}) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]interface{}{"error": msg})
+}
+
+func readJSON(r *http.Request, v interface{}) error {
+	r.Body = http.MaxBytesReader(nil, r.Body, maxBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	return dec.Decode(v)
+}
+
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		ip := strings.TrimSpace(strings.Split(xff, ",")[0])
+		if ip != "" {
+			return ip
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+func truncRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) > n {
+		return string(r[:n])
+	}
+	return s
+}
+
+/* ---------- レート制限（IP単位・スライディングウィンドウ） ---------- */
+
+type rateLimiter struct {
+	mu   sync.Mutex
+	hits map[string][]time.Time
+}
+
+func newRateLimiter() *rateLimiter { return &rateLimiter{hits: map[string][]time.Time{}} }
+
+func (rl *rateLimiter) allow(key string, limit int, window time.Duration) bool {
+	now := time.Now()
+	cutoff := now.Add(-window)
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	arr := rl.hits[key]
+	kept := arr[:0]
+	for _, t := range arr {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= limit {
+		rl.hits[key] = kept
+		return false
+	}
+	rl.hits[key] = append(kept, now)
+	return true
+}
+
+/* ---------- JWT（HS256・自前実装） ---------- */
+
+func (s *Server) issueToken(userID string) string {
+	now := time.Now()
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	payloadBytes, _ := json.Marshal(map[string]interface{}{
+		"sub": userID,
+		"iat": now.Unix(),
+		"exp": now.Add(30 * 24 * time.Hour).Unix(),
+	})
+	payload := base64.RawURLEncoding.EncodeToString(payloadBytes)
+	msg := header + "." + payload
+	mac := hmac.New(sha256.New, s.jwtKey)
+	mac.Write([]byte(msg))
+	return msg + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) verifyToken(tok string) (string, error) {
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 {
+		return "", errors.New("bad token")
+	}
+	mac := hmac.New(sha256.New, s.jwtKey)
+	mac.Write([]byte(parts[0] + "." + parts[1]))
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil || subtle.ConstantTimeCompare(sig, mac.Sum(nil)) != 1 {
+		return "", errors.New("bad signature")
+	}
+	pb, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", err
+	}
+	var claims struct {
+		Sub string `json:"sub"`
+		Exp int64  `json:"exp"`
+	}
+	if err := json.Unmarshal(pb, &claims); err != nil {
+		return "", err
+	}
+	if claims.Sub == "" || time.Now().Unix() > claims.Exp {
+		return "", errors.New("expired")
+	}
+	return claims.Sub, nil
+}
+
+func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		h := r.Header.Get("Authorization")
+		if !strings.HasPrefix(h, "Bearer ") {
+			writeErr(w, http.StatusUnauthorized, "ログインが必要です")
+			return
+		}
+		uid, err := s.verifyToken(strings.TrimSpace(h[len("Bearer "):]))
+		if err != nil {
+			writeErr(w, http.StatusUnauthorized, "ログインが必要です")
+			return
+		}
+		ctx := context.WithValue(r.Context(), userIDKey, uid)
+		next(w, r.WithContext(ctx))
+	}
+}
+
+func userID(r *http.Request) string {
+	v, _ := r.Context().Value(userIDKey).(string)
+	return v
+}
+
+/* ---------- 認証API ---------- */
+
+type userOut struct {
+	ID       string `json:"id"`
+	Nickname string `json:"nickname"`
+	Email    string `json:"email"`
+}
+
+func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	if !s.regLimiter.allow(clientIP(r), 5, time.Minute) {
+		writeErr(w, http.StatusTooManyRequests, "しばらく待ってから再度お試しください")
+		return
+	}
+	var req struct {
+		Nickname string `json:"nickname"`
+		Email    string `json:"email"`
+		Password string `json:"password"`
+		Agree    bool   `json:"agree"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "リクエストが不正です")
+		return
+	}
+	req.Nickname = truncRunes(strings.TrimSpace(req.Nickname), 50)
+	req.Email = strings.ToLower(strings.TrimSpace(req.Email))
+	if req.Nickname == "" {
+		writeErr(w, http.StatusBadRequest, "ニックネームを入力してください")
+		return
+	}
+	if !strings.Contains(req.Email, "@") || len(req.Email) > 254 {
+		writeErr(w, http.StatusBadRequest, "メールアドレスの形式が正しくありません")
+		return
+	}
+	if n := len([]rune(req.Password)); n < 8 || n > 200 {
+		writeErr(w, http.StatusBadRequest, "パスワードは8文字以上200文字以内で入力してください")
+		return
+	}
+	if !req.Agree {
+		writeErr(w, http.StatusBadRequest, "利用規約とプライバシーポリシーへの同意が必要です")
+		return
+	}
+	var exists int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE email=?`, req.Email).Scan(&exists); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if exists > 0 {
+		writeErr(w, http.StatusConflict, "このメールアドレスは既に登録されています")
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	now := time.Now().Unix()
+	u := userOut{ID: randomID("u_"), Nickname: req.Nickname, Email: req.Email}
+	if _, err := s.db.Exec(`INSERT INTO users(id, nickname, email, password_hash, agreed_at, created_at) VALUES(?,?,?,?,?,?)`,
+		u.ID, u.Nickname, u.Email, string(hash), now, now); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]interface{}{"user": u})
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.loginLimiter.allow(clientIP(r), 10, time.Minute) {
+		writeErr(w, http.StatusTooManyRequests, "しばらく待ってから再度お試しください")
+		return
+	}
+	var req struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "リクエストが不正です")
+		return
+	}
+	email := strings.ToLower(strings.TrimSpace(req.Email))
+	var u userOut
+	var hash string
+	err := s.db.QueryRow(`SELECT id, nickname, email, password_hash FROM users WHERE email=?`, email).Scan(&u.ID, &u.Nickname, &u.Email, &hash)
+	if err != nil || bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)) != nil {
+		writeErr(w, http.StatusUnauthorized, "メールアドレスまたはパスワードが正しくありません")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"token": s.issueToken(u.ID), "user": u})
+}
+
+/* ---------- 旅行API ---------- */
+
+type tripOut struct {
+	ID          string          `json:"id"`
+	OwnerID     string          `json:"ownerId"`
+	MyRole      string          `json:"myRole"`
+	MemberCount int             `json:"memberCount"`
+	Name        string          `json:"name"`
+	Destination string          `json:"destination"`
+	Start       string          `json:"start"`
+	End         string          `json:"end"`
+	Budget      int64           `json:"budget"`
+	Memo        string          `json:"memo"`
+	Data        json.RawMessage `json:"data"`
+	CreatedAt   int64           `json:"createdAt"`
+	UpdatedAt   int64           `json:"updatedAt"`
+}
+
+func (s *Server) loadTrip(tripID string) (*tripOut, error) {
+	var t tripOut
+	var data string
+	err := s.db.QueryRow(`SELECT id, owner_id, name, destination, start_date, end_date, budget, memo, data, created_at, updated_at,
+		(SELECT COUNT(*) FROM trip_members WHERE trip_id=trips.id) FROM trips WHERE id=?`, tripID).
+		Scan(&t.ID, &t.OwnerID, &t.Name, &t.Destination, &t.Start, &t.End, &t.Budget, &t.Memo, &data, &t.CreatedAt, &t.UpdatedAt, &t.MemberCount)
+	if err != nil {
+		return nil, err
+	}
+	if data == "" {
+		data = "{}"
+	}
+	t.Data = json.RawMessage(data)
+	return &t, nil
+}
+
+// tripRole は呼び出し者の役割を返す。メンバーでなければ role="" 。
+func (s *Server) tripRole(tripID, uid string) (ownerID string, role string, err error) {
+	err = s.db.QueryRow(`SELECT owner_id FROM trips WHERE id=?`, tripID).Scan(&ownerID)
+	if err != nil {
+		return "", "", err
+	}
+	if ownerID == uid {
+		return ownerID, "owner", nil
+	}
+	err = s.db.QueryRow(`SELECT role FROM trip_members WHERE trip_id=? AND user_id=?`, tripID, uid).Scan(&role)
+	if err == sql.ErrNoRows {
+		return ownerID, "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	return ownerID, role, nil
+}
+
+func canEdit(role string) bool { return role == "owner" || role == "admin" || role == "editor" }
+func canManage(role string) bool { return role == "owner" || role == "admin" }
+
+type tripInput struct {
+	Name        string          `json:"name"`
+	Destination string          `json:"destination"`
+	Start       string          `json:"start"`
+	End         string          `json:"end"`
+	Budget      int64           `json:"budget"`
+	Memo        string          `json:"memo"`
+	Data        json.RawMessage `json:"data"`
+	BaseUpdatedAt int64         `json:"baseUpdatedAt"`
+}
+
+func normalizeTripInput(in *tripInput) (string, error) {
+	in.Name = truncRunes(strings.TrimSpace(in.Name), 200)
+	in.Destination = truncRunes(strings.TrimSpace(in.Destination), 200)
+	in.Memo = truncRunes(in.Memo, 5000)
+	data := strings.TrimSpace(string(in.Data))
+	if data == "" {
+		data = `{"items":[],"expenses":[],"packing":[],"accommodations":[]}`
+	}
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(data), &probe); err != nil {
+		return "", errors.New("data が不正です")
+	}
+	return data, nil
+}
+
+func (s *Server) handleListTrips(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	rows, err := s.db.Query(`
+		SELECT t.id FROM trips t
+		WHERE t.owner_id=?
+		   OR EXISTS (SELECT 1 FROM trip_members m WHERE m.trip_id=t.id AND m.user_id=?)
+		ORDER BY t.updated_at DESC`, uid, uid)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	trips := []tripOut{}
+	for _, id := range ids {
+		t, err := s.loadTrip(id)
+		if err != nil {
+			continue
+		}
+		_, role, err := s.tripRole(id, uid)
+		if err != nil || role == "" {
+			continue
+		}
+		t.MyRole = role
+		trips = append(trips, *t)
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"trips": trips})
+}
+
+func (s *Server) handleCreateTrip(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	var in tripInput
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, "リクエストが不正です")
+		return
+	}
+	data, err := normalizeTripInput(&in)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	now := time.Now().UnixMilli()
+	id := randomID("t_")
+	if _, err := s.db.Exec(`INSERT INTO trips(id, owner_id, name, destination, start_date, end_date, budget, memo, data, created_at, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, uid, in.Name, in.Destination, in.Start, in.End, in.Budget, in.Memo, data, now, now); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	t, err := s.loadTrip(id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	t.MyRole = "owner"
+	writeJSON(w, http.StatusCreated, t)
+}
+
+func (s *Server) handleUpdateTrip(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	tripID := r.PathValue("id")
+	_, role, err := s.tripRole(tripID, uid)
+	if err == sql.ErrNoRows {
+		writeErr(w, http.StatusNotFound, "旅行が見つかりません")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if role == "" {
+		writeErr(w, http.StatusNotFound, "旅行が見つかりません")
+		return
+	}
+	if !canEdit(role) {
+		writeErr(w, http.StatusForbidden, "閲覧専用のため編集できません")
+		return
+	}
+	var in tripInput
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, "リクエストが不正です")
+		return
+	}
+	data, err := normalizeTripInput(&in)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	current, err := s.loadTrip(tripID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if in.BaseUpdatedAt < current.UpdatedAt {
+		current.MyRole = role
+		writeJSON(w, http.StatusConflict, map[string]interface{}{
+			"error": "サーバー側で更新されています",
+			"trip":  current,
+		})
+		return
+	}
+	now := time.Now().UnixMilli()
+	if now <= current.UpdatedAt {
+		now = current.UpdatedAt + 1
+	}
+	if _, err := s.db.Exec(`UPDATE trips SET name=?, destination=?, start_date=?, end_date=?, budget=?, memo=?, data=?, updated_at=? WHERE id=?`,
+		in.Name, in.Destination, in.Start, in.End, in.Budget, in.Memo, data, now, tripID); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	t, err := s.loadTrip(tripID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	t.MyRole = role
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (s *Server) handleDeleteTrip(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	tripID := r.PathValue("id")
+	ownerID, role, err := s.tripRole(tripID, uid)
+	if err == sql.ErrNoRows {
+		writeErr(w, http.StatusNotFound, "旅行が見つかりません")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if role == "" {
+		writeErr(w, http.StatusNotFound, "旅行が見つかりません")
+		return
+	}
+	if ownerID != uid {
+		writeErr(w, http.StatusForbidden, "削除できるのはオーナーのみです")
+		return
+	}
+	if _, err := s.db.Exec(`DELETE FROM trip_members WHERE trip_id=?`, tripID); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if _, err := s.db.Exec(`DELETE FROM trips WHERE id=?`, tripID); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok"})
+}
+
+/* ---------- メンバーAPI ---------- */
+
+type memberOut struct {
+	UserID   string `json:"userId"`
+	Nickname string `json:"nickname"`
+	Email    string `json:"email"`
+	Role     string `json:"role"`
+}
+
+func validRole(role string) bool {
+	return role == "admin" || role == "editor" || role == "viewer"
+}
+
+func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	tripID := r.PathValue("id")
+	ownerID, role, err := s.tripRole(tripID, uid)
+	if err == sql.ErrNoRows || role == "" {
+		writeErr(w, http.StatusNotFound, "旅行が見つかりません")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	members := []memberOut{}
+	var ow userOut
+	if err := s.db.QueryRow(`SELECT id, nickname, email FROM users WHERE id=?`, ownerID).Scan(&ow.ID, &ow.Nickname, &ow.Email); err == nil {
+		members = append(members, memberOut{UserID: ow.ID, Nickname: ow.Nickname, Email: ow.Email, Role: "owner"})
+	}
+	rows, err := s.db.Query(`SELECT u.id, u.nickname, u.email, m.role FROM trip_members m JOIN users u ON u.id=m.user_id WHERE m.trip_id=? ORDER BY m.created_at`, tripID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var m memberOut
+		if err := rows.Scan(&m.UserID, &m.Nickname, &m.Email, &m.Role); err == nil {
+			members = append(members, m)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"members": members})
+}
+
+func (s *Server) handleAddMember(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	tripID := r.PathValue("id")
+	ownerID, role, err := s.tripRole(tripID, uid)
+	if err == sql.ErrNoRows || role == "" {
+		writeErr(w, http.StatusNotFound, "旅行が見つかりません")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if !canManage(role) {
+		writeErr(w, http.StatusForbidden, "メンバーを招待できるのはオーナーと管理者のみです")
+		return
+	}
+	var req struct {
+		Email string `json:"email"`
+		Role  string `json:"role"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "リクエストが不正です")
+		return
+	}
+	req.Email = strings.ToLower(strings.TrimSpace(req.Email))
+	if !validRole(req.Role) {
+		writeErr(w, http.StatusBadRequest, "役割が不正です")
+		return
+	}
+	var target userOut
+	err = s.db.QueryRow(`SELECT id, nickname, email FROM users WHERE email=?`, req.Email).Scan(&target.ID, &target.Nickname, &target.Email)
+	if err == sql.ErrNoRows {
+		writeErr(w, http.StatusNotFound, "そのメールアドレスのアカウントが見つかりません")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if target.ID == ownerID {
+		writeErr(w, http.StatusBadRequest, "オーナーはメンバーとして追加できません")
+		return
+	}
+	if _, err := s.db.Exec(`INSERT INTO trip_members(trip_id, user_id, role, created_at) VALUES(?,?,?,?)
+		ON CONFLICT(trip_id, user_id) DO UPDATE SET role=excluded.role`,
+		tripID, target.ID, req.Role, time.Now().Unix()); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, memberOut{UserID: target.ID, Nickname: target.Nickname, Email: target.Email, Role: req.Role})
+}
+
+func (s *Server) handleUpdateMember(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	tripID := r.PathValue("id")
+	targetID := r.PathValue("userId")
+	_, role, err := s.tripRole(tripID, uid)
+	if err == sql.ErrNoRows || role == "" {
+		writeErr(w, http.StatusNotFound, "旅行が見つかりません")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if !canManage(role) {
+		writeErr(w, http.StatusForbidden, "役割を変更できるのはオーナーと管理者のみです")
+		return
+	}
+	var req struct {
+		Role string `json:"role"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "リクエストが不正です")
+		return
+	}
+	if !validRole(req.Role) {
+		writeErr(w, http.StatusBadRequest, "役割が不正です")
+		return
+	}
+	res, err := s.db.Exec(`UPDATE trip_members SET role=? WHERE trip_id=? AND user_id=?`, req.Role, tripID, targetID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeErr(w, http.StatusNotFound, "メンバーが見つかりません")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok"})
+}
+
+func (s *Server) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	tripID := r.PathValue("id")
+	targetID := r.PathValue("userId")
+	_, role, err := s.tripRole(tripID, uid)
+	if err == sql.ErrNoRows || role == "" {
+		writeErr(w, http.StatusNotFound, "旅行が見つかりません")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if targetID != uid && !canManage(role) {
+		writeErr(w, http.StatusForbidden, "メンバーを削除できるのはオーナーと管理者のみです")
+		return
+	}
+	res, err := s.db.Exec(`DELETE FROM trip_members WHERE trip_id=? AND user_id=?`, tripID, targetID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeErr(w, http.StatusNotFound, "メンバーが見つかりません")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok"})
+}
+
+/* ---------- 起動 ---------- */
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func noCache(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func main() {
+	jwtKey := os.Getenv("JWT_SIGNING_KEY")
+	if len(jwtKey) < 32 {
+		log.Fatal("JWT_SIGNING_KEY が未設定か短すぎます（32文字以上必要）")
+	}
+	dbPath := envOr("DATABASE_PATH", "./tabilog.db")
+	db, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL&_busy_timeout=5000")
+	if err != nil {
+		log.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	schema := `
+	CREATE TABLE IF NOT EXISTS users(
+		id TEXT PRIMARY KEY,
+		nickname TEXT NOT NULL,
+		email TEXT NOT NULL UNIQUE,
+		password_hash TEXT NOT NULL,
+		agreed_at INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS trips(
+		id TEXT PRIMARY KEY,
+		owner_id TEXT NOT NULL,
+		name TEXT NOT NULL DEFAULT '',
+		destination TEXT NOT NULL DEFAULT '',
+		start_date TEXT NOT NULL DEFAULT '',
+		end_date TEXT NOT NULL DEFAULT '',
+		budget INTEGER NOT NULL DEFAULT 0,
+		memo TEXT NOT NULL DEFAULT '',
+		data TEXT NOT NULL DEFAULT '{}',
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS trip_members(
+		trip_id TEXT NOT NULL,
+		user_id TEXT NOT NULL,
+		role TEXT NOT NULL,
+		created_at INTEGER NOT NULL,
+		PRIMARY KEY(trip_id, user_id)
+	);
+	CREATE INDEX IF NOT EXISTS idx_members_user ON trip_members(user_id);
+	`
+	if _, err := db.Exec(schema); err != nil {
+		log.Fatal(err)
+	}
+
+	s := &Server{
+		db:           db,
+		jwtKey:       []byte(jwtKey),
+		publicBase:   envOr("PUBLIC_BASE_URL", ""),
+		loginLimiter: newRateLimiter(),
+		regLimiter:   newRateLimiter(),
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok"})
+	})
+	mux.HandleFunc("POST /api/auth/register", s.handleRegister)
+	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
+	mux.HandleFunc("GET /api/trips", s.auth(s.handleListTrips))
+	mux.HandleFunc("POST /api/trips", s.auth(s.handleCreateTrip))
+	mux.HandleFunc("PUT /api/trips/{id}", s.auth(s.handleUpdateTrip))
+	mux.HandleFunc("DELETE /api/trips/{id}", s.auth(s.handleDeleteTrip))
+	mux.HandleFunc("GET /api/trips/{id}/members", s.auth(s.handleListMembers))
+	mux.HandleFunc("POST /api/trips/{id}/members", s.auth(s.handleAddMember))
+	mux.HandleFunc("PUT /api/trips/{id}/members/{userId}", s.auth(s.handleUpdateMember))
+	mux.HandleFunc("DELETE /api/trips/{id}/members/{userId}", s.auth(s.handleRemoveMember))
+	mux.Handle("GET /", noCache(http.FileServer(http.Dir("web"))))
+
+	addr := envOr("LISTEN_ADDR", "127.0.0.1:18082")
+	log.Printf("TabiLog server listening on %s (db=%s)", addr, dbPath)
+	srv := &http.Server{Addr: addr, Handler: securityHeaders(mux)}
+	if err := srv.ListenAndServe(); err != nil {
+		log.Fatal(err)
+	}
+}

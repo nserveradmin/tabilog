@@ -79,4 +79,6 @@ a.maplink{color:var(--accent-dark);font-weight:600;text-decoration:none}
 .note-box{background:#fffbe9;border:1px solid #f0e3ac;border-radius:12px;padding:12px 14px;font-size:13.5px;line-height:1.7;margin-bottom:12px}
 .seg-btns{display:flex;gap:8px;margin:6px 0 2px}
 .seg-btns .btn{flex:1}
+.share-badge{display:inline-block;background:#e8f4f5;color:var(--accent-dark);border:1px solid var(--accent);border-radius:999px;padding:1px 9px;font-size:11px;font-weight:700;white-space:nowrap}
+.pack-item select{width:auto;flex:0 0 auto;padding:6px;font-size:13px}
 @media (min-width:640px){.modal-bg{align-items:center}.modal{border-radius:18px}}

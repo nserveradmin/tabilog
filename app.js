@@ -17,7 +17,7 @@ function load() {
   } catch (e) { /* ignore */ }
   return { trips: [], items: [], expenses: [], packing: [], accommodations: [] };
 }
-function save() { localStorage.setItem(DB_KEY, JSON.stringify(DB)); }
+function save() { localStorage.setItem(DB_KEY, JSON.stringify(DB)); schedulePushAll(); }
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 function yen(n) { return '¥' + Number(n || 0).toLocaleString('ja-JP'); }
@@ -94,7 +94,7 @@ function tripCardHtml(t, extra) {
     '<div class="trip-name">' + esc(t.name || '無題の旅行') + '</div>' +
     '<div class="trip-meta">' + (t.destination ? '📍 ' + esc(t.destination) + '<br>' : '') +
     (t.start ? '🗓 ' + fmtDate(t.start) + ' 〜 ' + fmtDate(t.end) + (days ? '（' + days + '日間）' : '') : '日程未設定') +
-    '<br>合計費用 <span class="cost">' + yen(total) + '</span>' + (t.budget ? ' / 予算 ' + yen(t.budget) : '') + '</div>' +
+    '<br>合計費用 <span class="cost">' + yen(total) + '</span>' + (t.budget ? ' / 予算 ' + yen(t.budget) : '') + shareBadgeHtml(t) + '</div>' +
     (extra || '') + '</div>';
 }
 function renderHome() {
@@ -138,14 +138,18 @@ function renderTripDetail() {
   if (!days.includes(state.day)) state.day = days[0] || t.start;
   const total = tripTotalCost(t.id);
   const byCat = tripCostByCategory(t.id);
+  const editable = canEditTrip(t);
+  const isOwnerTrip = tripRoleOf(t) === 'owner';
   let h = '<button class="btn gray small" onclick="backToList()">← 一覧へ戻る</button>';
   h += '<div class="card" style="margin-top:12px"><div class="trip-name">' + esc(t.name || '無題の旅行') + '</div>' +
     '<div class="trip-meta">' + (t.destination ? '📍 ' + esc(t.destination) + '<br>' : '') +
     (t.start ? '🗓 ' + fmtDate(t.start) + ' 〜 ' + fmtDate(t.end) : '日程未設定') +
-    (t.memo ? '<br>📝 ' + esc(t.memo) : '') + '</div>' +
-    '<div class="seg-btns"><button class="btn sub small" onclick="openTripEditor(\'' + t.id + '\')">旅行情報を編集</button>' +
+    (t.memo ? '<br>📝 ' + esc(t.memo) : '') + shareBadgeHtml(t) + '</div>' +
+    (!editable ? '<div class="progress-note">この旅行は閲覧専用です（共有されています）。編集はできません。</div>' : '') +
+    '<div class="seg-btns">' +
+    (editable ? '<button class="btn sub small" onclick="openTripEditor(\'' + t.id + '\')">旅行情報を編集</button>' : '') +
     '<button class="btn sub small" onclick="gotoPacking(\'' + t.id + '\')">🎒 持ち物</button>' +
-    '<button class="btn danger small" onclick="deleteTrip(\'' + t.id + '\')">削除</button></div></div>';
+    (isOwnerTrip ? '<button class="btn danger small" onclick="deleteTrip(\'' + t.id + '\')">削除</button>' : '') + '</div></div>';
 
   h += '<div class="card"><div class="kv"><span class="k">費用合計</span><span class="v">' + yen(total) + '</span></div>';
   if (t.budget) {
@@ -167,11 +171,13 @@ function renderTripDetail() {
       'チェックイン ' + fmtDate(a.checkInDate) + ' ' + esc(a.checkInTime || '') + (a.lastCheckInTime ? '（最終 ' + esc(a.lastCheckInTime) + '）' : '') +
       '<br>チェックアウト ' + fmtDate(a.checkOutDate) + ' ' + esc(a.checkOutTime || '') +
       (a.room ? '<br>部屋番号 ' + esc(a.room) : '') + (a.memo ? '<br>' + esc(a.memo) : '') + '</div>' +
-      '<div class="seg-btns"><button class="btn sub small" onclick="openAccomEditor(\'' + a.id + '\')">編集</button><button class="btn danger small" onclick="deleteAccom(\'' + a.id + '\')">削除</button></div></div>';
+      (editable ? '<div class="seg-btns"><button class="btn sub small" onclick="openAccomEditor(\'' + a.id + '\')">編集</button><button class="btn danger small" onclick="deleteAccom(\'' + a.id + '\')">削除</button></div>' : '') + '</div>';
   });
-  h += '<button class="btn gray block" onclick="openAccomEditor(null)">＋ 宿泊施設を追加</button></div>';
+  h += (editable ? '<button class="btn gray block" onclick="openAccomEditor(null)">＋ 宿泊施設を追加</button>' : '') + '</div>';
 
   h += '<div class="card"><div class="trip-name" style="font-size:15px">🌤 天気（目的地）</div><div id="wx-box">' + wxBoxHtml(t) + '</div></div>';
+
+  h += shareCardHtml(t);
 
   if (!days.length) {
     h += '<div class="empty">日程が未設定です。旅行情報の編集から開始日・終了日を設定してください。</div>';
@@ -190,15 +196,15 @@ function renderTripDetail() {
   if (!items.length) h += '<div class="empty">この日の予定はまだありません。</div>';
   items.forEach(it => {
     const idx = DB.items.findIndex(x => x.id === it.id);
-    const upDown = '<button class="icon-btn" title="上へ" onclick="event.stopPropagation();moveItemPos(\'' + it.id + '\',-1)">↑</button>' +
-      '<button class="icon-btn" title="下へ" onclick="event.stopPropagation();moveItemPos(\'' + it.id + '\',1)">↓</button>';
+    const upDown = editable ? ('<button class="icon-btn" title="上へ" onclick="event.stopPropagation();moveItemPos(\'' + it.id + '\',-1)">↑</button>' +
+      '<button class="icon-btn" title="下へ" onclick="event.stopPropagation();moveItemPos(\'' + it.id + '\',1)">↓</button>') : '';
     if (it.kind === 'move') {
       h += '<div class="tl-item"><div class="tl-time"><div class="arr">' + fmtMin(it._start) + '</div><div class="dep">↓ ' + fmtMin(it._end) + '</div></div>' +
         '<div class="tl-dot move"><i></i></div>' +
         '<div class="tl-body move" onclick="openItemEditor(\'' + it.id + '\')"><div class="tl-title">🚃 ' + esc(it.transport || '電車') + 'で移動' + (it.startMin != null ? '<span class="fixed-badge">固定</span>' : '') + (it.durAuto ? '<span class="auto-badge">自動</span>' : '') + '</div>' +
         '<div class="tl-sub">' + (it.title ? esc(it.title) + ' ／ ' : '') + '所要 ' + (it.travelMin || 0) + '分' + (it.distanceKm ? ' ／ 約' + it.distanceKm + 'km' : '') + (it.cost ? ' ／ <span class="cost">' + yen(it.cost) + '</span>' : '') + (it.memo ? '<br>' + esc(it.memo) : '') + '</div>' +
         '<div>' + upDown + '</div>' +
-        (hasGmapsKey() ? '<div style="margin-top:6px"><button class="btn sub small" onclick="event.stopPropagation();fetchMoveDuration(\'' + it.id + '\')">所要時間を取得</button></div>' : '') +
+        (editable && hasGmapsKey() ? '<div style="margin-top:6px"><button class="btn sub small" onclick="event.stopPropagation();fetchMoveDuration(\'' + it.id + '\')">所要時間を取得</button></div>' : '') +
         '</div></div>';
     } else {
       h += '<div class="tl-item"><div class="tl-time"><div class="arr">' + fmtMin(it._start) + '</div><div class="dep">〜 ' + fmtMin(it._end) + '</div></div>' +
@@ -212,16 +218,16 @@ function renderTripDetail() {
   });
   h += '</div>';
   if (places.length >= 2) h += '<a class="btn sub block" target="_blank" rel="noopener" href="' + mapsDirUrl(places) + '">この日のルートをGoogleマップで開く</a>';
-  if (hasGmapsKey() && items.some(i => i.kind === 'move')) h += '<button class="btn sub block" onclick="fetchAllMoveDurations()">この日の移動時間をまとめて取得</button>';
-  h += '<div class="seg-btns"><button class="btn" onclick="openItemEditor(null,\'stay\')">＋ 予定を追加</button><button class="btn sub" onclick="openItemEditor(null,\'move\')">＋ 移動を追加</button></div>';
+  if (editable && hasGmapsKey() && items.some(i => i.kind === 'move')) h += '<button class="btn sub block" onclick="fetchAllMoveDurations()">この日の移動時間をまとめて取得</button>';
+  if (editable) h += '<div class="seg-btns"><button class="btn" onclick="openItemEditor(null,\'stay\')">＋ 予定を追加</button><button class="btn sub" onclick="openItemEditor(null,\'move\')">＋ 移動を追加</button></div>';
 
   const exps = tripExpenses(t.id).filter(e => e.date === state.day);
   h += '<h2 class="sec">この日の費用（予定以外）</h2>';
   if (!exps.length) h += '<div class="progress-note">宿泊費など、予定に紐づかない費用はこちらに登録できます。</div>';
   exps.forEach(e => {
-    h += '<div class="pack-item"><div class="nm">' + esc(e.title || e.category) + ' <span class="memo">' + esc(e.category) + '</span></div><span class="cost">' + yen(e.amount) + '</span><button class="icon-btn" onclick="deleteExpense(\'' + e.id + '\')">✕</button></div>';
+    h += '<div class="pack-item"><div class="nm">' + esc(e.title || e.category) + ' <span class="memo">' + esc(e.category) + '</span></div><span class="cost">' + yen(e.amount) + '</span>' + (editable ? '<button class="icon-btn" onclick="deleteExpense(\'' + e.id + '\')">✕</button>' : '') + '</div>';
   });
-  h += '<button class="btn gray block" onclick="openExpenseEditor()">＋ 費用を追加</button>';
+  if (editable) h += '<button class="btn gray block" onclick="openExpenseEditor()">＋ 費用を追加</button>';
   view.innerHTML = h;
   if (state.showMap && hasGmapsKey()) initDayMap();
 }
@@ -229,6 +235,7 @@ function setDay(d) { state.day = d; renderTripDetail(); }
 function gotoPacking(tripId) { state.tripId = null; state.tab = 'packing'; state.packTripId = tripId; render(); }
 function moveItemPos(id, dir) {
   const it = DB.items.find(i => i.id === id); if (!it) return;
+  if (!guardEdit(getTrip(it.tripId))) return;
   const dayList = dayItems(it.tripId, it.date);
   const pos = dayList.findIndex(i => i.id === id);
   const swapWith = dayList[pos + dir]; if (!swapWith) return;
@@ -245,6 +252,7 @@ function num(id) { const v = parseInt(val(id), 10); return isNaN(v) ? 0 : v; }
 
 function openTripEditor(id) {
   const t = id ? getTrip(id) : null;
+  if (t && !guardEdit(t)) return;
   openModal('<h3>' + (t ? '旅行情報を編集' : '新しい旅行') + '</h3>' +
     '<label class="f">旅行名 *</label><input type="text" id="f-name" value="' + esc(t ? t.name : '') + '" placeholder="例：京都旅行">' +
     '<label class="f">目的地</label><input type="text" id="f-dest" value="' + esc(t ? t.destination : '') + '" placeholder="例：京都">' +
@@ -262,10 +270,18 @@ function saveTrip(id) {
   if (id) { Object.assign(getTrip(id), data); }
   else { const t = Object.assign({ id: uid(), createdAt: Date.now() }, data); DB.trips.push(t); id = t.id; }
   save(); closeModal();
+  const savedTrip = getTrip(id);
+  if (savedTrip && !savedTrip.serverId) uploadTrip(savedTrip).then(() => { if (state.tripId === id) renderTripDetail(); });
   if (state.tripId || state.tab === 'trips') openTrip(id); else render();
 }
 function deleteTrip(id) {
+  const t = getTrip(id);
+  if (t && tripRoleOf(t) !== 'owner') { alert('削除できるのはオーナーのみです'); return; }
   if (!confirm('この旅行と、予定・費用・持ち物をすべて削除します。よろしいですか？')) return;
+  if (t && t.serverId && authToken) {
+    apiFetch('/api/trips/' + encodeURIComponent(t.serverId), { method: 'DELETE' }).catch(() => {});
+    delete lastPushed[t.serverId];
+  }
   DB.trips = DB.trips.filter(t => t.id !== id);
   DB.items = DB.items.filter(i => i.tripId !== id);
   DB.expenses = DB.expenses.filter(e => e.tripId !== id);
@@ -275,6 +291,7 @@ function deleteTrip(id) {
 }
 
 function openItemEditor(id, kind) {
+  if (!guardEdit(getTrip(state.tripId))) return;
   const it = id ? DB.items.find(i => i.id === id) : null;
   const k = it ? it.kind : (kind || 'stay');
   const catOpts = CATEGORIES.map(c => '<option value="' + c + '"' + (it && it.category === c ? ' selected' : '') + '>' + c + '</option>').join('');
@@ -320,11 +337,13 @@ function saveItem(id, kind) {
   save(); closeModal(); renderTripDetail();
 }
 function deleteItem(id) {
+  if (!guardEdit(getTrip(state.tripId))) return;
   if (!confirm('この項目を削除しますか？')) return;
   DB.items = DB.items.filter(i => i.id !== id);
   save(); closeModal(); renderTripDetail();
 }
 function openExpenseEditor() {
+  if (!guardEdit(getTrip(state.tripId))) return;
   const catOpts = CATEGORIES.map(c => '<option value="' + c + '">' + c + '</option>').join('');
   openModal('<h3>費用を追加（' + fmtDate(state.day) + '）</h3>' +
     '<label class="f">内容 *</label><input type="text" id="f-title" placeholder="例：ホテル代">' +
@@ -339,6 +358,7 @@ function saveExpense() {
   save(); closeModal(); renderTripDetail();
 }
 function deleteExpense(id) {
+  if (!guardEdit(getTrip(state.tripId))) return;
   if (!confirm('この費用を削除しますか？')) return;
   DB.expenses = DB.expenses.filter(e => e.id !== id);
   save(); renderTripDetail();
@@ -372,34 +392,39 @@ function renderPacking() {
   if (!DB.trips.length) { view.innerHTML = '<h2 class="sec">持ち物</h2><div class="empty">先に旅行を作成してください。</div>'; return; }
   if (!state.packTripId || !getTrip(state.packTripId)) state.packTripId = DB.trips[0].id;
   const t = getTrip(state.packTripId);
+  const pEditable = canEditTrip(t);
   const list = DB.packing.filter(p => p.tripId === t.id);
   const done = list.filter(p => p.checked).length;
   let h = '<h2 class="sec">持ち物リスト</h2><div class="chips">' +
     DB.trips.map(x => '<button class="chip' + (x.id === t.id ? ' active' : '') + '" onclick="state.packTripId=\'' + x.id + '\';renderPacking()">' + esc(x.name || '無題') + '</button>').join('') + '</div>';
-  h += '<div class="progress-note">' + esc(t.name) + '：' + done + ' / ' + list.length + ' 準備済み</div>';
+  h += '<div class="progress-note">' + esc(t.name) + '：' + done + ' / ' + list.length + ' 準備済み' + (pEditable ? '' : '（閲覧専用のため変更できません）') + '</div>';
   list.forEach(p => {
-    h += '<div class="pack-item' + (p.checked ? ' done' : '') + '"><input type="checkbox"' + (p.checked ? ' checked' : '') + ' onchange="togglePack(\'' + p.id + '\')">' +
+    h += '<div class="pack-item' + (p.checked ? ' done' : '') + '"><input type="checkbox"' + (p.checked ? ' checked' : '') + (pEditable ? '' : ' disabled') + ' onchange="togglePack(\'' + p.id + '\')">' +
       '<div class="nm">' + esc(p.name) + (p.memo ? '<div class="memo">' + esc(p.memo) + '</div>' : '') + '</div>' +
-      '<button class="icon-btn" onclick="deletePack(\'' + p.id + '\')">✕</button></div>';
+      (pEditable ? '<button class="icon-btn" onclick="deletePack(\'' + p.id + '\')">✕</button>' : '') + '</div>';
   });
   if (!list.length) h += '<div class="empty">持ち物がまだ登録されていません。</div>';
-  h += '<div class="card"><label class="f" style="margin-top:0">持ち物を追加</label><input type="text" id="p-name" placeholder="例：充電器">' +
-    '<label class="f">メモ（任意）</label><input type="text" id="p-memo" placeholder="">' +
-    '<button class="btn block" onclick="addPack()">追加</button></div>';
+  if (pEditable) {
+    h += '<div class="card"><label class="f" style="margin-top:0">持ち物を追加</label><input type="text" id="p-name" placeholder="例：充電器">' +
+      '<label class="f">メモ（任意）</label><input type="text" id="p-memo" placeholder="">' +
+      '<button class="btn block" onclick="addPack()">追加</button></div>';
+  }
   view.innerHTML = h;
 }
 function addPack() {
+  if (!guardEdit(getTrip(state.packTripId))) return;
   const name = val('p-name'); if (!name) { alert('持ち物名を入力してください'); return; }
   DB.packing.push({ id: uid(), tripId: state.packTripId, name, memo: val('p-memo'), checked: false });
   save(); renderPacking();
 }
-function togglePack(id) { const p = DB.packing.find(x => x.id === id); if (p) { p.checked = !p.checked; save(); renderPacking(); } }
-function deletePack(id) { DB.packing = DB.packing.filter(p => p.id !== id); save(); renderPacking(); }
+function togglePack(id) { const p = DB.packing.find(x => x.id === id); if (p) { if (!guardEdit(getTrip(p.tripId))) { renderPacking(); return; } p.checked = !p.checked; save(); renderPacking(); } }
+function deletePack(id) { const p = DB.packing.find(x => x.id === id); if (p && !guardEdit(getTrip(p.tripId))) return; DB.packing = DB.packing.filter(p => p.id !== id); save(); renderPacking(); }
 
 /* ---------- 設定 ---------- */
 function renderSettings() {
   const gk = gmapsKey();
   view.innerHTML = '<h2 class="sec">設定</h2>' +
+    accountCardHtml() +
     '<div class="card"><div class="trip-name" style="font-size:15px">Google Maps APIキー</div>' +
     '<div class="trip-meta">状態：' + (gk ? '設定済み' : '未設定') + '<br>キーを設定すると、見つけるタブのスポット検索、移動の所要時間の自動取得、旅行詳細の地図表示が有効になります。</div>' +
     '<label class="f">APIキー</label><input type="password" id="g-key" value="' + esc(gk) + '" placeholder="AIza..." autocomplete="off">' +
@@ -408,12 +433,12 @@ function renderSettings() {
     '<div id="g-test-result" class="progress-note"></div>' +
     '<div class="progress-note">※ キーはこのブラウザ内にのみ保存されます。外部サーバーには送信されません。</div></div>' +
     '<div class="card"><div class="trip-name" style="font-size:15px">データ管理</div>' +
-    '<div class="trip-meta">データはこの端末のブラウザ内に保存されています（アカウント・同期は今後の対応）。</div>' +
+    '<div class="trip-meta">データはこの端末のブラウザ内に保存され、ログイン中はサーバーと自動で同期されます。</div>' +
     '<button class="btn sub block" onclick="exportData()">データをエクスポート（JSON）</button>' +
     '<label class="btn gray block" style="margin-top:10px">データをインポート<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<button class="btn danger block" onclick="wipeData()">全データを削除</button></div>' +
     '<div class="card"><div class="trip-name" style="font-size:15px">アプリ情報</div>' +
-    '<div class="trip-meta">TabiLog v1.2（プロトタイプ）<br>対応済み：旅行管理／スケジュール（予定・移動の分離、時刻の自動計算）／費用・予算／持ち物／宿泊施設／天気（Open-Meteo）／計画表の印刷／Googleマップ連携（リンク）／Google Maps API連携（APIキー設定時：スポット検索・所要時間の自動取得・地図表示）<br>今後：アカウント・共有／交通費の自動取得／通知</div></div>';
+    '<div class="trip-meta">TabiLog v2.0<br>対応済み：旅行管理／スケジュール（予定・移動の分離、時刻の自動計算）／費用・予算／持ち物／宿泊施設／天気（Open-Meteo）／計画表の印刷／Googleマップ連携（リンク）／Google Maps API連携（APIキー設定時：スポット検索・所要時間の自動取得・地図表示）／アカウント・サーバー同期・共有（役割：オーナー/管理者/編集者/閲覧者）<br>今後：交通費の自動取得／通知</div></div>';
 }
 function exportData() {
   const blob = new Blob([JSON.stringify(DB, null, 2)], { type: 'application/json' });
@@ -445,6 +470,7 @@ render();
 
 /* ---------- 宿泊施設 ---------- */
 function openAccomEditor(id) {
+  if (!guardEdit(getTrip(state.tripId))) return;
   const a = id ? DB.accommodations.find(x => x.id === id) : null;
   const t = getTrip(state.tripId);
   openModal('<h3>' + (a ? '宿泊施設を編集' : '宿泊施設を追加') + '</h3>' +
@@ -467,6 +493,7 @@ function saveAccom(id) {
   save(); closeModal(); renderTripDetail();
 }
 function deleteAccom(id) {
+  if (!guardEdit(getTrip(state.tripId))) return;
   if (!confirm('この宿泊施設を削除しますか？')) return;
   DB.accommodations = DB.accommodations.filter(a => a.id !== id);
   save(); renderTripDetail();
@@ -671,6 +698,7 @@ function refreshAddPlaceDays() {
 function addPlaceToTrip(i) {
   const r = discoverResults[i]; if (!r) return;
   const tripId = val('ap-trip'), day = val('ap-day');
+  if (!guardEdit(getTrip(tripId))) return;
   if (!tripId || !day) { alert('旅行と日付を選んでください（日程が設定された旅行が対象です）'); return; }
   DB.items.push({ id: uid(), tripId, date: day, kind: 'stay', title: r.name || '', memo: r.formatted_address || '', startMin: null, stayMin: 60, cost: 0, category: '施設・観光費' });
   const t = getTrip(tripId); if (t) t.updatedAt = Date.now();
@@ -718,6 +746,7 @@ function fetchDurationForItem(item) {
 }
 async function fetchMoveDuration(id) {
   const item = DB.items.find(i => i.id === id); if (!item) return;
+  if (!guardEdit(getTrip(item.tripId))) return;
   if (!travelModeFor(item.transport || '電車')) { alert('この移動手段は所要時間の自動取得に対応していません'); return; }
   if (!moveEndpoints(computeDay(item.tripId, item.date), id)) { alert('前後の予定（場所）がそろっていないため取得できません'); return; }
   const ok = await fetchDurationForItem(item);
@@ -725,6 +754,7 @@ async function fetchMoveDuration(id) {
   else alert('所要時間を取得できませんでした');
 }
 async function fetchAllMoveDurations() {
+  if (!guardEdit(getTrip(state.tripId))) return;
   /* durAuto===false（手動設定）の移動は絶対に上書きしない */
   const targets = dayItems(state.tripId, state.day).filter(i => i.kind === 'move' && i.durAuto !== false);
   let done = 0, skipped = 0;
@@ -769,4 +799,389 @@ async function initDayMap() {
   } catch (e) {
     if (msg) msg.textContent = '地図を読み込めませんでした（APIキーを確認してください）。';
   }
+}
+
+/* ---------- アカウント・サーバー同期・共有（v2.0） ---------- */
+const TOKEN_LS = 'tabilog_token';
+const USER_LS = 'tabilog_user';
+const SERVER_URL_LS = 'tabilog_server_url';
+const DEFAULT_SERVER_URL = 'https://nserver.taila9210d.ts.net/tabilog';
+let authToken = '';
+let account = null;
+try {
+  authToken = localStorage.getItem(TOKEN_LS) || '';
+  account = JSON.parse(localStorage.getItem(USER_LS) || 'null');
+} catch (e) { authToken = ''; account = null; }
+let syncStatus = '';
+let syncingNow = false;
+let membersCache = {};
+const pushTimers = {};
+const lastPushed = {};
+
+function serverBase() {
+  if (location.protocol === 'http:' || location.protocol === 'https:') {
+    /* パス公開（/tabilog/ 等）でも同一オリジンの正しいAPIへ届くよう、現在のディレクトリを基準にする */
+    return location.pathname.replace(/\/[^/]*$/, '');
+  }
+  let u = '';
+  try { u = localStorage.getItem(SERVER_URL_LS) || ''; } catch (e) { /* ignore */ }
+  return (u || DEFAULT_SERVER_URL).replace(/\/+$/, '');
+}
+function apiFetch(path, opts) {
+  opts = opts || {};
+  const headers = Object.assign({}, opts.headers || {});
+  if (opts.body) headers['Content-Type'] = 'application/json';
+  if (authToken) headers['Authorization'] = 'Bearer ' + authToken;
+  return fetch(serverBase() + path, Object.assign({}, opts, { headers }));
+}
+function setAuth(token, user) {
+  authToken = token; account = user;
+  try { localStorage.setItem(TOKEN_LS, token); localStorage.setItem(USER_LS, JSON.stringify(user)); } catch (e) { /* ignore */ }
+}
+function clearAuth() {
+  authToken = ''; account = null; membersCache = {};
+  try { localStorage.removeItem(TOKEN_LS); localStorage.removeItem(USER_LS); } catch (e) { /* ignore */ }
+}
+
+/* ----- 役割 ----- */
+function tripRoleOf(t) {
+  if (!t) return 'owner';
+  if (!t.serverId) return 'owner';
+  return t.myRole || 'viewer';
+}
+function canEditTrip(t) {
+  const r = tripRoleOf(t);
+  return r === 'owner' || r === 'admin' || r === 'editor';
+}
+function guardEdit(trip) {
+  if (trip && !canEditTrip(trip)) { alert('閲覧専用のため編集できません'); return false; }
+  return true;
+}
+function roleLabel(r) {
+  return { owner: 'オーナー', admin: '管理者', editor: '編集者', viewer: '閲覧者' }[r] || r;
+}
+function shareBadgeHtml(t) {
+  if (!t || !t.serverId) return '';
+  if (t.myRole && t.myRole !== 'owner') return ' <span class="share-badge">共有・' + roleLabel(t.myRole) + '</span>';
+  if (t.myRole === 'owner' && (t.memberCount || 0) > 0) return ' <span class="share-badge">共有中</span>';
+  return '';
+}
+
+/* ----- 同期 ----- */
+function buildTripPayload(t) {
+  return {
+    name: t.name || '', destination: t.destination || '', start: t.start || '', end: t.end || '',
+    budget: t.budget || 0, memo: t.memo || '',
+    data: {
+      items: DB.items.filter(i => i.tripId === t.id),
+      expenses: DB.expenses.filter(e => e.tripId === t.id),
+      packing: DB.packing.filter(p => p.tripId === t.id),
+      accommodations: DB.accommodations.filter(a => a.tripId === t.id)
+    }
+  };
+}
+function applyServerTrip(st) {
+  let t = DB.trips.find(x => x.serverId === st.id);
+  const header = {
+    name: st.name || '', destination: st.destination || '', start: st.start || '', end: st.end || '',
+    budget: st.budget || 0, memo: st.memo || '',
+    updatedAt: st.updatedAt || Date.now(), serverUpdatedAt: st.updatedAt || 0,
+    myRole: st.myRole || 'viewer', memberCount: st.memberCount || 0
+  };
+  if (!t) {
+    t = Object.assign({ id: uid(), createdAt: st.createdAt || Date.now(), serverId: st.id }, header);
+    DB.trips.push(t);
+  } else {
+    Object.assign(t, header);
+  }
+  const data = st.data || {};
+  DB.items = DB.items.filter(i => i.tripId !== t.id).concat((data.items || []).map(x => Object.assign({}, x, { tripId: t.id })));
+  DB.expenses = DB.expenses.filter(e => e.tripId !== t.id).concat((data.expenses || []).map(x => Object.assign({}, x, { tripId: t.id })));
+  DB.packing = DB.packing.filter(p => p.tripId !== t.id).concat((data.packing || []).map(x => Object.assign({}, x, { tripId: t.id })));
+  DB.accommodations = DB.accommodations.filter(a => a.tripId !== t.id).concat((data.accommodations || []).map(x => Object.assign({}, x, { tripId: t.id })));
+  lastPushed[t.serverId] = JSON.stringify(buildTripPayload(t));
+  return t;
+}
+function removeTripLocal(localId) {
+  DB.trips = DB.trips.filter(t => t.id !== localId);
+  DB.items = DB.items.filter(i => i.tripId !== localId);
+  DB.expenses = DB.expenses.filter(e => e.tripId !== localId);
+  DB.packing = DB.packing.filter(p => p.tripId !== localId);
+  DB.accommodations = DB.accommodations.filter(a => a.tripId !== localId);
+  if (state.tripId === localId) state.tripId = null;
+}
+async function uploadTrip(t) {
+  if (!authToken || !t || t.serverId) return null;
+  try {
+    const res = await apiFetch('/api/trips', { method: 'POST', body: JSON.stringify(buildTripPayload(t)) });
+    if (!res.ok) return null;
+    const st = await res.json();
+    t.serverId = st.id; t.myRole = 'owner';
+    t.serverUpdatedAt = st.updatedAt; t.memberCount = st.memberCount || 0;
+    lastPushed[st.id] = JSON.stringify(buildTripPayload(t));
+    try { localStorage.setItem(DB_KEY, JSON.stringify(DB)); } catch (e) { /* ignore */ }
+    return st;
+  } catch (e) { return null; }
+}
+async function syncFromServer() {
+  if (!authToken || syncingNow) return;
+  syncingNow = true;
+  try {
+    for (const t of DB.trips.slice()) {
+      if (!t.serverId) await uploadTrip(t);
+    }
+    const res = await apiFetch('/api/trips');
+    if (res.status === 401) { clearAuth(); syncStatus = 'ログインの有効期限が切れました。再ログインしてください'; return; }
+    if (!res.ok) { syncStatus = '同期できませんでした'; return; }
+    const body = await res.json();
+    const serverTrips = body.trips || [];
+    const serverIds = new Set(serverTrips.map(x => x.id));
+    DB.trips.filter(t => t.serverId && !serverIds.has(t.serverId)).forEach(t => removeTripLocal(t.id));
+    serverTrips.forEach(st => applyServerTrip(st));
+    save();
+    syncStatus = '同期済み（' + new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' }) + '）';
+  } catch (e) {
+    syncStatus = 'サーバーに接続できません（ローカルモードで動作中）';
+  } finally {
+    syncingNow = false;
+  }
+}
+async function syncNow(manual) {
+  await syncFromServer();
+  if (state.tripId) renderTripDetail(); else render();
+  if (manual) alert(syncStatus || '同期しました');
+}
+function schedulePushAll() {
+  if (!authToken || syncingNow) return;
+  DB.trips.forEach(t => { if (t.serverId && t.myRole !== 'viewer') schedulePush(t); });
+}
+function schedulePush(t) {
+  clearTimeout(pushTimers[t.id]);
+  pushTimers[t.id] = setTimeout(() => pushTrip(t), 2000);
+}
+async function pushTrip(t) {
+  if (!authToken || !t.serverId || syncingNow) return;
+  const payload = buildTripPayload(t);
+  const key = JSON.stringify(payload);
+  if (lastPushed[t.serverId] === key) return;
+  try {
+    const body = Object.assign({}, payload, { baseUpdatedAt: t.serverUpdatedAt || 0 });
+    const res = await apiFetch('/api/trips/' + encodeURIComponent(t.serverId), { method: 'PUT', body: JSON.stringify(body) });
+    if (res.status === 409) {
+      const b = await res.json().catch(() => ({}));
+      if (b.trip) {
+        applyServerTrip(b.trip);
+        try { localStorage.setItem(DB_KEY, JSON.stringify(DB)); } catch (e) { /* ignore */ }
+        alert('サーバー側で更新されていたため、最新の内容を読み込みました');
+        if (state.tripId === t.id) renderTripDetail(); else render();
+      }
+      return;
+    }
+    if (res.ok) {
+      const st = await res.json();
+      t.serverUpdatedAt = st.updatedAt; t.updatedAt = st.updatedAt; t.memberCount = st.memberCount;
+      lastPushed[t.serverId] = key;
+      try { localStorage.setItem(DB_KEY, JSON.stringify(DB)); } catch (e) { /* ignore */ }
+    } else if (res.status === 401) {
+      clearAuth();
+    } else if (res.status === 403 || res.status === 404) {
+      syncFromServer().then(() => { if (state.tripId) renderTripDetail(); else render(); });
+    }
+  } catch (e) { /* オフライン時は何もしない（ローカルに保持） */ }
+}
+
+/* ----- アカウントUI ----- */
+function serverUrlFieldHtml() {
+  if (location.protocol !== 'file:') return '';
+  let cur = DEFAULT_SERVER_URL;
+  try { cur = localStorage.getItem(SERVER_URL_LS) || DEFAULT_SERVER_URL; } catch (e) { /* ignore */ }
+  return '<label class="f">サーバーURL（ファイルで開いている場合）</label><input type="text" id="ac-server" value="' + esc(cur) + '" onchange="saveServerUrl()">';
+}
+function saveServerUrl() {
+  const v = val('ac-server');
+  try { if (v) localStorage.setItem(SERVER_URL_LS, v.replace(/\/+$/, '')); } catch (e) { /* ignore */ }
+}
+function accountCardHtml() {
+  if (account) {
+    return '<div class="card"><div class="trip-name" style="font-size:15px">アカウント</div>' +
+      '<div class="trip-meta">' + esc(account.nickname) + '（' + esc(account.email) + '）<br>同期状態：' + esc(syncStatus || '—') + '</div>' +
+      serverUrlFieldHtml() +
+      '<div class="seg-btns"><button class="btn sub" onclick="syncNow(true)">今すぐ同期</button><button class="btn gray" onclick="doLogout()">ログアウト</button></div></div>';
+  }
+  return '<div class="card"><div class="trip-name" style="font-size:15px">アカウント</div>' +
+    '<div class="trip-meta">ログインすると旅行がサーバーに保存され、他の人と共有できます。未ログインでもローカルでそのまま使えます。</div>' +
+    serverUrlFieldHtml() +
+    '<h3 style="margin:14px 0 2px;font-size:15px">ログイン</h3>' +
+    '<label class="f">メールアドレス</label><input type="text" id="ac-email" autocomplete="email">' +
+    '<label class="f">パスワード</label><input type="password" id="ac-pass" autocomplete="current-password">' +
+    '<button class="btn block" onclick="doLogin()">ログイン</button>' +
+    '<h3 style="margin:18px 0 2px;font-size:15px">新規登録</h3>' +
+    '<label class="f">ニックネーム</label><input type="text" id="rg-name" autocomplete="nickname">' +
+    '<label class="f">メールアドレス</label><input type="text" id="rg-email" autocomplete="email">' +
+    '<label class="f">パスワード（8文字以上）</label><input type="password" id="rg-pass" autocomplete="new-password">' +
+    '<label class="checkline"><input type="checkbox" id="rg-agree"><span><a href="javascript:void(0)" onclick="showTerms()">利用規約・プライバシーポリシー</a>に同意します</span></label>' +
+    '<button class="btn block" onclick="doRegister()">登録する</button></div>';
+}
+function showTerms() {
+  openModal('<h3>利用規約・プライバシーポリシー（簡易版）</h3>' +
+    '<div style="font-size:13.5px;line-height:1.8">' +
+    '<p><b>利用規約</b><br>・本サービスは旅行計画の作成・共有のためのツールです。<br>・アカウント情報（メールアドレス・パスワード）はご自身で管理してください。<br>・他者の権利を侵害する目的での利用を禁止します。<br>・共有した旅行の内容は、共有メンバーが閲覧できます。<br>・サービス内容は予告なく変更・終了する場合があります。</p>' +
+    '<p><b>プライバシーポリシー</b><br>・登録情報（ニックネーム、メールアドレス）と旅行データは、サービス提供のためにサーバーに保存されます。<br>・パスワードはハッシュ化して保存し、平文では保持しません。<br>・旅行データを第三者へ提供することはありません（法令に基づく場合を除く）。<br>・共有機能を使うと、招待したメンバーがその旅行の内容を閲覧できます。</p></div>' +
+    '<div class="actions"><button class="btn" onclick="closeModal()">閉じる</button></div>');
+}
+async function doLogin() {
+  const email = val('ac-email');
+  const passEl = document.getElementById('ac-pass');
+  const pass = passEl ? passEl.value : '';
+  if (!email || !pass) { alert('メールアドレスとパスワードを入力してください'); return; }
+  try {
+    const res = await apiFetch('/api/auth/login', { method: 'POST', body: JSON.stringify({ email, password: pass }) });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) { alert(body.error || 'ログインできませんでした'); return; }
+    setAuth(body.token, body.user);
+    await syncFromServer();
+    renderSettings();
+    alert('ログインしました' + (syncStatus ? '（' + syncStatus + '）' : ''));
+  } catch (e) { alert('サーバーに接続できませんでした'); }
+}
+async function doRegister() {
+  const nickname = val('rg-name'), email = val('rg-email');
+  const passEl = document.getElementById('rg-pass');
+  const pass = passEl ? passEl.value : '';
+  const agreeEl = document.getElementById('rg-agree');
+  if (!nickname || !email || !pass) { alert('ニックネーム・メールアドレス・パスワードを入力してください'); return; }
+  if (!agreeEl || !agreeEl.checked) { alert('利用規約・プライバシーポリシーへの同意が必要です'); return; }
+  try {
+    const res = await apiFetch('/api/auth/register', { method: 'POST', body: JSON.stringify({ nickname, email, password: pass, agree: true }) });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) { alert(body.error || '登録できませんでした'); return; }
+    const lr = await apiFetch('/api/auth/login', { method: 'POST', body: JSON.stringify({ email, password: pass }) });
+    const lb = await lr.json().catch(() => ({}));
+    if (lr.ok) {
+      setAuth(lb.token, lb.user);
+      await syncFromServer();
+      renderSettings();
+      alert('登録してログインしました' + (syncStatus ? '（' + syncStatus + '）' : ''));
+    } else {
+      alert('登録しました。ログイン画面からログインしてください');
+      renderSettings();
+    }
+  } catch (e) { alert('サーバーに接続できませんでした'); }
+}
+function doLogout() {
+  if (!confirm('ログアウトしますか？（この端末のローカルデータは残ります）')) return;
+  clearAuth();
+  syncStatus = '';
+  renderSettings();
+}
+
+/* ----- 共有UI ----- */
+function shareCardHtml(t) {
+  if (!t.serverId) {
+    return '<div class="card"><div class="trip-name" style="font-size:15px">👥 共有</div>' +
+      '<div class="trip-meta">' + (authToken ? 'この旅行はまだサーバーに保存されていません。サーバーに保存すると共有できます。' : 'ログインすると旅行を共有できます。設定タブからログインしてください。') + '</div>' +
+      (authToken ? '<button class="btn sub block" onclick="uploadAndShare(\'' + t.id + '\')">サーバーに保存して共有を有効にする</button>' : '') + '</div>';
+  }
+  return '<div class="card"><div class="trip-name" style="font-size:15px">👥 共有</div><div id="share-box">' + shareBoxInner(t) + '</div></div>';
+}
+function shareBoxInner(t) {
+  const members = membersCache[t.serverId];
+  if (!members) {
+    loadMembers(t);
+    return '<div class="trip-meta">メンバーを読み込み中…</div>';
+  }
+  const myRole = t.myRole || 'viewer';
+  const manage = myRole === 'owner' || myRole === 'admin';
+  let h = members.map(m => {
+    const isOwnerRow = m.role === 'owner';
+    const isMe = account && m.userId === account.id;
+    let row = '<div class="pack-item"><div class="nm">' + esc(m.nickname) + (isMe ? '（あなた）' : '') + '<div class="memo">' + esc(m.email) + '</div></div><span class="share-badge">' + roleLabel(m.role) + '</span>';
+    if (manage && !isOwnerRow) {
+      row += '<select onchange="changeMemberRole(\'' + t.id + '\',\'' + m.userId + '\',this.value)">' +
+        ['admin', 'editor', 'viewer'].map(r => '<option value="' + r + '"' + (m.role === r ? ' selected' : '') + '>' + roleLabel(r) + '</option>').join('') + '</select>' +
+        '<button class="icon-btn" onclick="removeMember(\'' + t.id + '\',\'' + m.userId + '\')">✕</button>';
+    }
+    return row + '</div>';
+  }).join('');
+  if (manage) {
+    h += '<label class="f">メールアドレスで招待</label><input type="text" id="inv-email" placeholder="相手のメールアドレス">' +
+      '<label class="f">役割</label><select id="inv-role"><option value="viewer">閲覧者</option><option value="editor">編集者</option><option value="admin">管理者</option></select>' +
+      '<button class="btn block" onclick="inviteMember(\'' + t.id + '\')">招待する</button>' +
+      '<div class="progress-note">相手が TabiLog に登録済みのメールアドレスを指定してください。</div>';
+  }
+  if (myRole !== 'owner') {
+    h += '<button class="btn danger block" onclick="leaveTrip(\'' + t.id + '\')">この旅行から退出する</button>';
+  }
+  return h;
+}
+async function loadMembers(t) {
+  if (!t.serverId || !authToken) return;
+  try {
+    const res = await apiFetch('/api/trips/' + encodeURIComponent(t.serverId) + '/members');
+    if (!res.ok) return;
+    const body = await res.json();
+    membersCache[t.serverId] = body.members || [];
+    const box = document.getElementById('share-box');
+    if (box && state.tripId === t.id) box.innerHTML = shareBoxInner(t);
+  } catch (e) { /* ignore */ }
+}
+async function inviteMember(localId) {
+  const t = getTrip(localId); if (!t || !t.serverId) return;
+  const email = val('inv-email');
+  const role = val('inv-role') || 'viewer';
+  if (!email) { alert('メールアドレスを入力してください'); return; }
+  try {
+    const res = await apiFetch('/api/trips/' + encodeURIComponent(t.serverId) + '/members', { method: 'POST', body: JSON.stringify({ email, role }) });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) { alert(body.error || '招待できませんでした'); return; }
+    delete membersCache[t.serverId];
+    t.memberCount = (t.memberCount || 0) + 1;
+    renderTripDetail();
+    alert('招待しました');
+  } catch (e) { alert('サーバーに接続できませんでした'); }
+}
+async function changeMemberRole(localId, targetUserId, role) {
+  const t = getTrip(localId); if (!t || !t.serverId) return;
+  try {
+    const res = await apiFetch('/api/trips/' + encodeURIComponent(t.serverId) + '/members/' + encodeURIComponent(targetUserId), { method: 'PUT', body: JSON.stringify({ role }) });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) { alert(body.error || '役割を変更できませんでした'); renderTripDetail(); return; }
+    delete membersCache[t.serverId];
+    renderTripDetail();
+  } catch (e) { alert('サーバーに接続できませんでした'); }
+}
+async function removeMember(localId, targetUserId) {
+  const t = getTrip(localId); if (!t || !t.serverId) return;
+  if (!confirm('このメンバーを共有から外しますか？')) return;
+  try {
+    const res = await apiFetch('/api/trips/' + encodeURIComponent(t.serverId) + '/members/' + encodeURIComponent(targetUserId), { method: 'DELETE' });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) { alert(body.error || '削除できませんでした'); return; }
+    delete membersCache[t.serverId];
+    if (t.memberCount) t.memberCount--;
+    renderTripDetail();
+  } catch (e) { alert('サーバーに接続できませんでした'); }
+}
+async function leaveTrip(localId) {
+  const t = getTrip(localId); if (!t || !t.serverId || !account) return;
+  if (!confirm('この旅行から退出しますか？')) return;
+  try {
+    const res = await apiFetch('/api/trips/' + encodeURIComponent(t.serverId) + '/members/' + encodeURIComponent(account.id), { method: 'DELETE' });
+    if (!res.ok) { const b = await res.json().catch(() => ({})); alert(b.error || '退出できませんでした'); return; }
+    delete membersCache[t.serverId];
+    await syncFromServer();
+    state.tripId = null;
+    render();
+  } catch (e) { alert('サーバーに接続できませんでした'); }
+}
+async function uploadAndShare(localId) {
+  const t = getTrip(localId); if (!t) return;
+  const st = await uploadTrip(t);
+  if (st) renderTripDetail();
+  else alert('サーバーに保存できませんでした。ログイン状態を確認してください');
+}
+
+/* 起動時：ログイン済みなら静かに同期（失敗してもローカルモードで通常動作） */
+if (authToken) {
+  syncFromServer().then(() => { render(); }).catch(() => {});
 }
