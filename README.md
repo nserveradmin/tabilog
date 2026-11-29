@@ -4,7 +4,7 @@
 
 仕様書は [docs/spec.md](docs/spec.md)（企画概要・要件定義・UI/UX設計・追加要件・DB設計・技術選定）。
 
-## 現在の実装（v2.11）
+## 現在の実装（v2.12）
 
 フロントエンドはフレームワークなしの HTML/CSS/JavaScript（SPA）。Go + SQLite の単一バイナリサーバー（`server/`）がアカウント・保存・共有を担う。v2.1 で通知・遅延時の調整提案・Googleログイン・航空便情報・運賃取得・おすすめチップを追加し、仕様書の機能はすべて実装済みとなった（OAuth の設定と再デプロイはユーザー作業として残る）。
 
@@ -27,6 +27,15 @@ v2.5 では画面構成を再編した（機能は不変、サーバー変更な
 - **ヘッダーのスリム化**：ワードマークのみにし、「次の旅行まで◯日」のメタ表示は廃止（日数はホームの「次の旅行」カードに一本化）
 - **設定**：Google Maps / Aviationstack の API キーは「高度な設定」の折りたたみ（既定は閉）の中へ移した
 - **旅行の作成モーダル簡素化**：新規作成時は「旅行名・日程・カバー」のみ表示し、目的地・予算・メモは編集時のみ表示する
+
+v2.12 では **APIキーのサーバー側方式**を実装した（本人の決定「サーバーに置く形式に変える」による。v2.10 で廃止したクライアント側キー入力の後継）：
+
+- **キーはサーバーの env にだけ置く**：`GOOGLE_MAPS_API_KEY` / `AVIATIONSTACK_API_KEY`（どちらも任意。未設定ならその機能は無効）。`GET /api/config` には有効可否（`mapsEnabled` / `flightsEnabled`）だけが含まれ、**キー値そのものはクライアントに渡らない**。お客様の画面にキー入力欄は出ない
+- **データ系 API はサーバー経由**：認証必須のプロキシ `POST /api/maps/places`（Places テキスト検索）/ `POST /api/maps/directions`（所要時間・運賃）/ `POST /api/maps/geocode`（ジオコーディング）/ `POST /api/flights/lookup`（Aviationstack の運航情報）を追加。レート制限30回/分/IP、上流タイムアウト10秒、上流エラー（非200・Google のエラーステータス・Aviationstack の error）は 502 に変換する。応答 JSON は Google / Aviationstack の形式のまま素通しするため、クライアントの既存パース処理をそのまま使っている。キー未設定時は 503 を返す
+- **クライアントの判定を置き換え**：従来の localStorage キー判定（hasGmapsKey / hasAviationKey）を `/api/config` の `mapsEnabled` / `flightsEnabled` に置き換え、boot で config の取得を待ってから初回描画する。v2.10 の旧キー掃除（起動時に localStorage の旧キーを削除）は維持
+- **埋め込みの日次マップ（Maps JavaScript API）は廃止**：JS API はブラウザ側へのキー露出が必須でサーバー方式と両立しないため。代替として日程タブに「Googleマップで開く」（その日の地点が1つ）／「この日のルートを開く」（地点が2つ以上、その日の予定地点を経由地として開くルートリンク）を出す。予定データの形状は変更していない
+- **キー未設定時の振る舞い**：従来通りリンク方式フォールバック（Googleマップで探す、ルートリンク、手入力）がそのまま動く
+- **有効化手順**（サーバー管理者の作業）：Google Cloud Console で **Places API / Directions API / Geocoding API** を有効化した API キーを作成し、`/etc/tabilog/tabilog.env` に `GOOGLE_MAPS_API_KEY=...` を追記してサービスを再起動する（**Maps JavaScript API は不要**になった）。航空便情報を使う場合は Aviationstack のキーを `AVIATIONSTACK_API_KEY=...` として同様に追記する
 
 v2.11 では **PWA 対応**を行った（ブラウザから「ホーム画面に追加」してアプリとしてインストールできる）：
 
@@ -138,7 +147,7 @@ v2.6 ではスマホ表示の細部を仕上げた（機能・サーバー変更
   1. `icon-192.png`（192×192）、`icon-512.png`（512×512）、`icon-maskable-512.png`（512×512）の3ファイルを、同じファイル名のまま web ルート（このフォルダ直下）に上書きする。maskable はプラットフォーム側で四隅が切り取られるため、絵柄は中央80%の円の内側に収めること
   2. ファイル名と manifest の記述は変えない（変えるとインストール済み端末に新しいアイコンが届かない場合がある）
   3. 通常通り再デプロイする。アイコン自体はサービスワーカーのプリキャッシュ対象なので、版数（下記）を上げると確実に差し替わる
-- バージョンを上げるときは `sw.js` の `CACHE_NAME`（例：`tabilog-shell-v2.11`）の版数も一緒に上げること。古いキャッシュは新しいサービスワーカーの activate 時に自動で削除される。
+- バージョンを上げるときは `sw.js` の `CACHE_NAME`（例：`tabilog-shell-v2.12`）の版数も一緒に上げること。古いキャッシュは新しいサービスワーカーの activate 時に自動で削除される。
 
 ## サーバー
 
@@ -155,6 +164,8 @@ v2.6 ではスマホ表示の細部を仕上げた（機能・サーバー変更
 | `GOOGLE_CLIENT_ID` | （空） | Google OAuth クライアントID。`GOOGLE_CLIENT_SECRET` と両方設定された場合のみ Google ログインが有効になる |
 | `GOOGLE_CLIENT_SECRET` | （空） | Google OAuth クライアントシークレット |
 | `GOOGLE_REDIRECT_URL` | `https://nserver.taila9210d.ts.net/tabilog/auth/google/callback` | Google 側に登録するリダイレクトURI（サーバーはパス部分 `/auth/google/callback` で受ける） |
+| `GOOGLE_MAPS_API_KEY` | （空） | Google Maps Platform の API キー（サーバー専用、Places / Directions / Geocoding 用）。設定時のみスポット検索・所要時間の自動取得が有効になる。クライアントには渡らない |
+| `AVIATIONSTACK_API_KEY` | （空） | Aviationstack の API キー（サーバー専用）。設定時のみ航空便の運航情報取得が有効になる。クライアントには渡らない |
 
 ### 起動方法
 
@@ -165,8 +176,8 @@ mkdir -p web   # フロント一式（index.html / app.js / style.css / manifest
 JWT_SIGNING_KEY=<32文字以上のランダム文字列> DATABASE_PATH=/var/lib/tabilog/tabilog.db ./tabilog-server
 ```
 
-- API：`POST /api/auth/register`、`POST /api/auth/login`、`GET /api/auth/me`、`GET /api/config`（Googleログインの有効可否）、`GET /auth/google/start`、`GET /auth/google/callback`、`GET/POST /api/trips`、`PUT/DELETE /api/trips/:id`、`GET/POST /api/trips/:id/members`、`PUT/DELETE /api/trips/:id/members/:userId`、`POST/GET /api/trips/:id/invite-links`、`DELETE /api/trips/:id/invite-links/:token`、`GET /api/invite-links/:token`、`POST /api/invite-links/:token/accept`、`GET /health`
-- レート制限（ログイン10回/分、登録5回/分、IP単位）、セキュリティヘッダー、JSONボディ上限12MB
+- API：`POST /api/auth/register`、`POST /api/auth/login`、`GET /api/auth/me`、`GET /api/config`（Googleログイン・Maps・航空便情報の有効可否。キー値は含まない）、`GET /auth/google/start`、`GET /auth/google/callback`、`GET/POST /api/trips`、`PUT/DELETE /api/trips/:id`、`GET/POST /api/trips/:id/members`、`PUT/DELETE /api/trips/:id/members/:userId`、`POST/GET /api/trips/:id/invite-links`、`DELETE /api/trips/:id/invite-links/:token`、`GET /api/invite-links/:token`、`POST /api/invite-links/:token/accept`、`POST /api/maps/places`・`POST /api/maps/directions`・`POST /api/maps/geocode`・`POST /api/flights/lookup`（いずれも認証必須の外部APIプロキシ）、`GET /health`
+- レート制限（ログイン10回/分、登録5回/分、外部APIプロキシ30回/分、IP単位）、セキュリティヘッダー、JSONボディ上限12MB
 - 旅行の保存はヘッダー項目＋ `data` JSON（items/expenses/packing/accommodations）の一括保存で、更新時は `baseUpdatedAt` による楽観チェック（競合時は 409 でサーバー側コピーを返す）
 
 ### デプロイ手順（残作業・ユーザー作業）
@@ -184,6 +195,7 @@ JWT_SIGNING_KEY=<32文字以上のランダム文字列> DATABASE_PATH=/var/lib/
 機能の実装は完了しているが、有効化には以下が残っている：
 
 1. **Googleログイン用の OAuth クライアント**：Google Cloud で OAuth クライアント（Web）を作成し、リダイレクトURI に `https://nserver.taila9210d.ts.net/tabilog/auth/google/callback` を登録。サーバーの環境変数 `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` に設定する
-2. **再デプロイ**：v2.11 のバイナリとフロントを配置し直す（`sudo bash ~/tabilog-deploy/install.sh` を再実行。デプロイキットの中身を v2.11 に差し替えてから。v2.11 では web ルートに `manifest.webmanifest` / `sw.js` / `icon-192.png` / `icon-512.png` / `icon-maskable-512.png` が増えているので、コピー漏れに注意）
+2. **再デプロイ**：v2.12 のバイナリとフロントを配置し直す（`sudo bash ~/tabilog-deploy/install.sh` を再実行。デプロイキットの中身を v2.12 に差し替えてから）
+3. **Maps / 航空便情報の有効化（任意）**：上記 v2.12 の有効化手順の通り、`/etc/tabilog/tabilog.env` に `GOOGLE_MAPS_API_KEY` / `AVIATIONSTACK_API_KEY` を追記して再起動する。キーの発行自体はサーバー管理者の作業として残る
 
-※クライアント側の APIキー入力は v2.10 で廃止した。Google Maps の自動取得（スポット検索・所要時間/運賃・地図表示）と航空便情報を復活させる場合は、キーをサーバー側で保持する方式（サーバー側キー方式）を別途実装する。
+※クライアント側の APIキー入力は v2.10 で廃止し、v2.12 でサーバー側キー方式に移行済み。キーは `/api/config` に含まれず外に出ない。埋め込み地図は廃止され、Googleマップへのリンクで代替している。

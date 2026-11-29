@@ -1,4 +1,4 @@
-// TabiLog サーバー v2.4
+// TabiLog サーバー v2.12
 // Go + SQLite 単一バイナリ。アカウント認証（JWT/bcrypt）、旅行の保存と共有（役割ベース権限）を提供する。
 // フロントエンドは ./web から静的配信し、/api/* を API として処理する（1プロセス構成）。
 package main
@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -38,6 +39,10 @@ type Server struct {
 	googleID       string
 	googleSecret   string
 	googleRedirect string
+	mapsKey        string
+	aviationKey    string
+	proxyLimiter   *rateLimiter
+	upstream       *http.Client
 }
 
 type ctxKey string
@@ -333,7 +338,162 @@ func (s *Server) googleEnabled() bool {
 }
 
 func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]interface{}{"googleEnabled": s.googleEnabled()})
+	/* キー値そのものは絶対に返さず、有効かどうかだけを知らせる */
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"googleEnabled":  s.googleEnabled(),
+		"mapsEnabled":    s.mapsKey != "",
+		"flightsEnabled": s.aviationKey != "",
+	})
+}
+
+/* ---------- 外部APIプロキシ（v2.12：サーバー側キー方式） ----------
+   APIキーはサーバーの env にだけ置き、ブラウザからはこのプロキシ経由でのみ呼ぶ。
+   クライアントへは /api/config で有効可否だけを知らせ、キー値は渡さない。 */
+
+// proxyGet は上流 API へ GET し、JSON 応答をそのままクライアントへ返す。
+// 通信失敗・上流の非200・上流のエラーステータスは 502 に変換し、詳細はクライアントへ出さない。
+func (s *Server) proxyGet(w http.ResponseWriter, upstreamURL string) {
+	resp, err := s.upstream.Get(upstreamURL)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "外部サービスに接続できませんでした")
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		writeErr(w, http.StatusBadGateway, "外部サービスでエラーが発生しました")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "外部サービスでエラーが発生しました")
+		return
+	}
+	/* Google 系は HTTP 200 でも status フィールドでエラーを返すため、ここで 502 に変換する。
+	   Aviationstack のエラー（error フィールド）も同様に扱う */
+	var probe struct {
+		Status string          `json:"status"`
+		Error  json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(body, &probe) == nil {
+		if probe.Status != "" && probe.Status != "OK" && probe.Status != "ZERO_RESULTS" {
+			writeErr(w, http.StatusBadGateway, "外部サービスでエラーが発生しました")
+			return
+		}
+		if len(probe.Error) > 0 && string(probe.Error) != "null" {
+			writeErr(w, http.StatusBadGateway, "外部サービスでエラーが発生しました")
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
+// proxyPre はプロキシ共通の前処理（レート制限30回/分/IP、キー未設定なら 503）。
+func (s *Server) proxyPre(w http.ResponseWriter, r *http.Request, key string) bool {
+	if !s.proxyLimiter.allow(clientIP(r), 30, time.Minute) {
+		writeErr(w, http.StatusTooManyRequests, "しばらく待ってから再度お試しください")
+		return false
+	}
+	if key == "" {
+		writeErr(w, http.StatusServiceUnavailable, "この機能は現在利用できません")
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleMapsPlaces(w http.ResponseWriter, r *http.Request) {
+	if !s.proxyPre(w, r, s.mapsKey) {
+		return
+	}
+	var req struct {
+		Query string `json:"query"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "リクエストが不正です")
+		return
+	}
+	q := strings.TrimSpace(req.Query)
+	if q == "" {
+		writeErr(w, http.StatusBadRequest, "キーワードを入力してください")
+		return
+	}
+	u := "https://maps.googleapis.com/maps/api/place/textsearch/json?language=ja&query=" + url.QueryEscape(q) + "&key=" + url.QueryEscape(s.mapsKey)
+	s.proxyGet(w, u)
+}
+
+func (s *Server) handleMapsDirections(w http.ResponseWriter, r *http.Request) {
+	if !s.proxyPre(w, r, s.mapsKey) {
+		return
+	}
+	var req struct {
+		Origin      string `json:"origin"`
+		Destination string `json:"destination"`
+		Mode        string `json:"mode"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "リクエストが不正です")
+		return
+	}
+	origin := strings.TrimSpace(req.Origin)
+	destination := strings.TrimSpace(req.Destination)
+	if origin == "" || destination == "" {
+		writeErr(w, http.StatusBadRequest, "出発地と目的地を入力してください")
+		return
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" {
+		mode = "transit"
+	}
+	switch mode {
+	case "driving", "walking", "bicycling", "transit":
+	default:
+		writeErr(w, http.StatusBadRequest, "移動手段が不正です")
+		return
+	}
+	u := "https://maps.googleapis.com/maps/api/directions/json?language=ja&origin=" + url.QueryEscape(origin) +
+		"&destination=" + url.QueryEscape(destination) + "&mode=" + mode + "&key=" + url.QueryEscape(s.mapsKey)
+	s.proxyGet(w, u)
+}
+
+func (s *Server) handleMapsGeocode(w http.ResponseWriter, r *http.Request) {
+	if !s.proxyPre(w, r, s.mapsKey) {
+		return
+	}
+	var req struct {
+		Address string `json:"address"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "リクエストが不正です")
+		return
+	}
+	addr := strings.TrimSpace(req.Address)
+	if addr == "" {
+		writeErr(w, http.StatusBadRequest, "住所を入力してください")
+		return
+	}
+	u := "https://maps.googleapis.com/maps/api/geocode/json?language=ja&address=" + url.QueryEscape(addr) + "&key=" + url.QueryEscape(s.mapsKey)
+	s.proxyGet(w, u)
+}
+
+func (s *Server) handleFlightLookup(w http.ResponseWriter, r *http.Request) {
+	if !s.proxyPre(w, r, s.aviationKey) {
+		return
+	}
+	var req struct {
+		Flight string `json:"flight"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "リクエストが不正です")
+		return
+	}
+	no := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(req.Flight), " ", ""))
+	if no == "" {
+		writeErr(w, http.StatusBadRequest, "便名を入力してください")
+		return
+	}
+	u := "https://api.aviationstack.com/v1/flights?access_key=" + url.QueryEscape(s.aviationKey) + "&flight_iata=" + url.QueryEscape(no)
+	s.proxyGet(w, u)
 }
 
 func (s *Server) handleGoogleStart(w http.ResponseWriter, r *http.Request) {
@@ -433,7 +593,7 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		if nickname == "" {
 			nickname = strings.Split(email, "@")[0]
 		}
-		hash, herr := bcrypt.GenerateFromPassword([]byte(randomID("g_") + randomID("g_")), bcrypt.DefaultCost)
+		hash, herr := bcrypt.GenerateFromPassword([]byte(randomID("g_")+randomID("g_")), bcrypt.DefaultCost)
 		if herr != nil {
 			fail("サーバーエラーが発生しました")
 			return
@@ -503,18 +663,18 @@ func (s *Server) tripRole(tripID, uid string) (ownerID string, role string, err 
 	return ownerID, role, nil
 }
 
-func canEdit(role string) bool { return role == "owner" || role == "admin" || role == "editor" }
+func canEdit(role string) bool   { return role == "owner" || role == "admin" || role == "editor" }
 func canManage(role string) bool { return role == "owner" || role == "admin" }
 
 type tripInput struct {
-	Name        string          `json:"name"`
-	Destination string          `json:"destination"`
-	Start       string          `json:"start"`
-	End         string          `json:"end"`
-	Budget      int64           `json:"budget"`
-	Memo        string          `json:"memo"`
-	Data        json.RawMessage `json:"data"`
-	BaseUpdatedAt int64         `json:"baseUpdatedAt"`
+	Name          string          `json:"name"`
+	Destination   string          `json:"destination"`
+	Start         string          `json:"start"`
+	End           string          `json:"end"`
+	Budget        int64           `json:"budget"`
+	Memo          string          `json:"memo"`
+	Data          json.RawMessage `json:"data"`
+	BaseUpdatedAt int64           `json:"baseUpdatedAt"`
 }
 
 func normalizeTripInput(in *tripInput) (string, error) {
@@ -1123,6 +1283,10 @@ func main() {
 		googleID:       os.Getenv("GOOGLE_CLIENT_ID"),
 		googleSecret:   os.Getenv("GOOGLE_CLIENT_SECRET"),
 		googleRedirect: envOr("GOOGLE_REDIRECT_URL", "https://nserver.taila9210d.ts.net/tabilog/auth/google/callback"),
+		mapsKey:        os.Getenv("GOOGLE_MAPS_API_KEY"),
+		aviationKey:    os.Getenv("AVIATIONSTACK_API_KEY"),
+		proxyLimiter:   newRateLimiter(),
+		upstream:       &http.Client{Timeout: 10 * time.Second},
 	}
 
 	mux := http.NewServeMux()
@@ -1148,6 +1312,21 @@ func main() {
 	mux.HandleFunc("DELETE /api/trips/{id}/invite-links/{token}", s.auth(s.handleRevokeInviteLink))
 	mux.HandleFunc("GET /api/invite-links/{token}", s.auth(s.handleGetInviteLink))
 	mux.HandleFunc("POST /api/invite-links/{token}/accept", s.auth(s.handleAcceptInviteLink))
+	mux.HandleFunc("POST /api/maps/places", s.auth(s.handleMapsPlaces))
+	mux.HandleFunc("POST /api/maps/directions", s.auth(s.handleMapsDirections))
+	mux.HandleFunc("POST /api/maps/geocode", s.auth(s.handleMapsGeocode))
+	mux.HandleFunc("POST /api/flights/lookup", s.auth(s.handleFlightLookup))
+	mux.HandleFunc("GET /manifest.webmanifest", func(w http.ResponseWriter, r *http.Request) {
+		/* FileServer の MIME 推定に頼らず、PWA 用の Content-Type を明示する */
+		w.Header().Set("Content-Type", "application/manifest+json")
+		w.Header().Set("Cache-Control", "no-cache")
+		http.ServeFile(w, r, "web/manifest.webmanifest")
+	})
+	mux.HandleFunc("GET /sw.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		http.ServeFile(w, r, "web/sw.js")
+	})
 	mux.Handle("GET /", noCache(http.FileServer(http.Dir("web"))))
 
 	addr := envOr("LISTEN_ADDR", "127.0.0.1:18082")
