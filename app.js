@@ -1,0 +1,530 @@
+'use strict';
+/* TabiLog v1 - 旅行計画・管理アプリ（ローカル保存版）
+   仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
+         費用・予算集計 / 持ち物チェック / Googleマップ連携（リンク形式） */
+const DB_KEY = 'tabilog_data_v1';
+const TRANSPORTS = ['電車', '車', 'バス', '飛行機', '徒歩', '自転車'];
+const CATEGORIES = ['交通費', '宿泊費', '食費', '施設・観光費', 'その他'];
+const WEEK = ['日', '月', '火', '水', '木', '金', '土'];
+
+let DB = load();
+let state = { tab: 'home', tripId: null, day: null, packTripId: null };
+
+function load() {
+  try {
+    const raw = localStorage.getItem(DB_KEY);
+    if (raw) { const d = JSON.parse(raw); if (d && Array.isArray(d.trips)) { d.items = d.items || []; d.expenses = d.expenses || []; d.packing = d.packing || []; d.accommodations = d.accommodations || []; return d; } }
+  } catch (e) { /* ignore */ }
+  return { trips: [], items: [], expenses: [], packing: [], accommodations: [] };
+}
+function save() { localStorage.setItem(DB_KEY, JSON.stringify(DB)); }
+function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+function yen(n) { return '¥' + Number(n || 0).toLocaleString('ja-JP'); }
+function todayStr() { const d = new Date(); return toStr(d); }
+function toStr(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+function parseDate(s) { const p = String(s).split('-').map(Number); return new Date(p[0], (p[1] || 1) - 1, p[2] || 1); }
+function addDays(s, n) { const d = parseDate(s); d.setDate(d.getDate() + n); return toStr(d); }
+function diffDays(a, b) { return Math.round((parseDate(b) - parseDate(a)) / 86400000); }
+function fmtDate(s) { if (!s) return ''; const d = parseDate(s); return (d.getMonth() + 1) + '月' + d.getDate() + '日（' + WEEK[d.getDay()] + '）'; }
+function fmtMin(m) { if (m == null || isNaN(m)) return '--:--'; m = Math.round(m); return Math.floor(m / 60) + ':' + String(m % 60).padStart(2, '0'); }
+function timeToMin(t) { if (!t) return null; const p = String(t).split(':').map(Number); if (isNaN(p[0])) return null; return p[0] * 60 + (p[1] || 0); }
+function minToTime(m) { if (m == null) return ''; return String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0'); }
+
+function getTrip(id) { return DB.trips.find(t => t.id === id) || null; }
+function tripDays(trip) {
+  const out = []; if (!trip || !trip.start || !trip.end) return out;
+  let cur = trip.start, guard = 0;
+  while (cur <= trip.end && guard++ < 62) { out.push(cur); cur = addDays(cur, 1); }
+  return out;
+}
+function dayItems(tripId, date) { return DB.items.filter(i => i.tripId === tripId && i.date === date); }
+
+/* 時刻チェーン計算: 先頭は手動時刻か既定9:00から開始。
+   予定=到着+滞在で出発、移動=出発+所要で到着。手動時刻がある予定はそこで再アンカーする。 */
+function computeDay(tripId, date) {
+  const items = dayItems(tripId, date);
+  let cursor = null;
+  return items.map(it => {
+    const start = (it.startMin != null) ? it.startMin : (cursor != null ? cursor : 540);
+    let end;
+    if (it.kind === 'move') end = start + (Number(it.travelMin) || 0);
+    else end = start + (Number(it.stayMin) || 0);
+    cursor = end;
+    return Object.assign({}, it, { _start: start, _end: end });
+  });
+}
+function tripItemsCost(tripId) { return DB.items.filter(i => i.tripId === tripId).reduce((s, i) => s + (Number(i.cost) || 0), 0); }
+function tripExpenses(tripId) { return DB.expenses.filter(e => e.tripId === tripId); }
+function tripTotalCost(tripId) { return tripItemsCost(tripId) + tripExpenses(tripId).reduce((s, e) => s + (Number(e.amount) || 0), 0); }
+function tripCostByCategory(tripId) {
+  const m = {};
+  DB.items.filter(i => i.tripId === tripId).forEach(i => { const c = i.category || 'その他'; m[c] = (m[c] || 0) + (Number(i.cost) || 0); });
+  tripExpenses(tripId).forEach(e => { const c = e.category || 'その他'; m[c] = (m[c] || 0) + (Number(e.amount) || 0); });
+  return m;
+}
+function mapsSearchUrl(q) { return 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(q); }
+function mapsDirUrl(places) {
+  if (!places.length) return '#';
+  let u = 'https://www.google.com/maps/dir/?api=1&origin=' + encodeURIComponent(places[0]) + '&destination=' + encodeURIComponent(places[places.length - 1]) + '&travelmode=transit';
+  if (places.length > 2) u += '&waypoints=' + encodeURIComponent(places.slice(1, -1).join('|'));
+  return u;
+}
+
+/* ---------- 画面遷移 ---------- */
+const view = document.getElementById('view');
+document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => {
+  state.tab = b.dataset.tab; state.tripId = null; render();
+}));
+function setTab(tab) { state.tab = tab; document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab)); }
+function render() {
+  setTab(state.tab);
+  if (state.tripId) { renderTripDetail(); return; }
+  if (state.tab === 'home') renderHome();
+  else if (state.tab === 'trips') renderTrips();
+  else if (state.tab === 'discover') renderDiscover();
+  else if (state.tab === 'packing') renderPacking();
+  else if (state.tab === 'settings') renderSettings();
+  window.scrollTo(0, 0);
+}
+function tripCardHtml(t, extra) {
+  const total = tripTotalCost(t.id);
+  const days = t.start && t.end ? (diffDays(t.start, t.end) + 1) : 0;
+  return '<div class="card tap" onclick="openTrip(\'' + t.id + '\')">' +
+    '<div class="trip-name">' + esc(t.name || '無題の旅行') + '</div>' +
+    '<div class="trip-meta">' + (t.destination ? '📍 ' + esc(t.destination) + '<br>' : '') +
+    (t.start ? '🗓 ' + fmtDate(t.start) + ' 〜 ' + fmtDate(t.end) + (days ? '（' + days + '日間）' : '') : '日程未設定') +
+    '<br>合計費用 <span class="cost">' + yen(total) + '</span>' + (t.budget ? ' / 予算 ' + yen(t.budget) : '') + '</div>' +
+    (extra || '') + '</div>';
+}
+function renderHome() {
+  const today = todayStr();
+  const upcoming = DB.trips.filter(t => t.end && t.end >= today).sort((a, b) => a.start < b.start ? -1 : 1);
+  const next = upcoming[0];
+  let h = '';
+  if (next) {
+    const d = diffDays(today, next.start);
+    const badge = d > 0 ? '<span class="countdown">出発まであと' + d + '日</span>' : (next.end >= today && next.start <= today ? '<span class="countdown">旅行中</span>' : '');
+    h += '<h2 class="sec">直近の旅行</h2>' + tripCardHtml(next, badge);
+  }
+  const recent = DB.trips.slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 5);
+  h += '<h2 class="sec">旅行計画</h2>';
+  if (!recent.length) h += '<div class="empty">まだ旅行がありません。<br>最初の旅行計画を作ってみましょう。</div>';
+  recent.forEach(t => { h += tripCardHtml(t); });
+  h += '<button class="btn block" onclick="openTripEditor(null)">＋ 新しい旅行を作成</button>';
+  view.innerHTML = h;
+}
+function renderTrips() {
+  const today = todayStr();
+  const list = DB.trips.slice().sort((a, b) => {
+    const ae = a.end && a.end < today ? 1 : 0, be = b.end && b.end < today ? 1 : 0;
+    if (ae !== be) return ae - be;
+    return (a.start || '') < (b.start || '') ? -1 : 1;
+  });
+  let h = '<h2 class="sec">旅行一覧</h2>';
+  if (!list.length) h += '<div class="empty">旅行計画がありません。</div>';
+  list.forEach(t => { h += tripCardHtml(t); });
+  h += '<button class="btn block" onclick="openTripEditor(null)">＋ 新しい旅行を作成</button>';
+  view.innerHTML = h;
+}
+function openTrip(id) { state.tripId = id; const t = getTrip(id); const today = todayStr(); state.day = (t && t.start && today >= t.start && today <= t.end) ? today : (t ? t.start : null); render(); }
+function backToList() { state.tripId = null; render(); }
+
+/* ---------- 旅行詳細・タイムライン ---------- */
+function renderTripDetail() {
+  const t = getTrip(state.tripId);
+  if (!t) { state.tripId = null; renderTrips(); return; }
+  const days = tripDays(t);
+  if (!days.includes(state.day)) state.day = days[0] || t.start;
+  const total = tripTotalCost(t.id);
+  const byCat = tripCostByCategory(t.id);
+  let h = '<button class="btn gray small" onclick="backToList()">← 一覧へ戻る</button>';
+  h += '<div class="card" style="margin-top:12px"><div class="trip-name">' + esc(t.name || '無題の旅行') + '</div>' +
+    '<div class="trip-meta">' + (t.destination ? '📍 ' + esc(t.destination) + '<br>' : '') +
+    (t.start ? '🗓 ' + fmtDate(t.start) + ' 〜 ' + fmtDate(t.end) : '日程未設定') +
+    (t.memo ? '<br>📝 ' + esc(t.memo) : '') + '</div>' +
+    '<div class="seg-btns"><button class="btn sub small" onclick="openTripEditor(\'' + t.id + '\')">旅行情報を編集</button>' +
+    '<button class="btn sub small" onclick="gotoPacking(\'' + t.id + '\')">🎒 持ち物</button>' +
+    '<button class="btn danger small" onclick="deleteTrip(\'' + t.id + '\')">削除</button></div></div>';
+
+  h += '<div class="card"><div class="kv"><span class="k">費用合計</span><span class="v">' + yen(total) + '</span></div>';
+  if (t.budget) {
+    const pct = Math.min(100, Math.round(total / t.budget * 100));
+    h += '<div class="kv"><span class="k">予算</span><span class="v">' + yen(t.budget) + '</span></div>' +
+      '<div class="kv"><span class="k">残り</span><span class="v">' + yen(t.budget - total) + '（使用率 ' + pct + '%）</span></div>' +
+      '<div class="bar"><i class="' + (total > t.budget ? 'over' : '') + '" style="width:' + pct + '%"></i></div>';
+  }
+  Object.keys(byCat).sort().forEach(c => { if (byCat[c]) h += '<div class="kv"><span class="k">' + esc(c) + '</span><span class="v">' + yen(byCat[c]) + '</span></div>'; });
+  h += '</div>';
+  h += '<button class="btn sub block" style="margin-bottom:12px" onclick="openPrintView(\'' + t.id + '\')">📄 計画表（印刷用）を開く</button>';
+
+  const accoms = DB.accommodations.filter(a => a.tripId === t.id);
+  h += '<div class="card"><div class="trip-name" style="font-size:15px">🏨 宿泊施設</div>';
+  if (!accoms.length) h += '<div class="trip-meta">未登録です。ホテル・旅館の情報を登録できます。</div>';
+  accoms.forEach(a => {
+    h += '<div style="margin-top:10px"><b>' + esc(a.name) + '</b>' +
+      '<div class="trip-meta">' + (a.address ? esc(a.address) + ' ／ <a class="maplink" target="_blank" rel="noopener" href="' + mapsSearchUrl(a.address || a.name) + '">地図</a><br>' : '') +
+      'チェックイン ' + fmtDate(a.checkInDate) + ' ' + esc(a.checkInTime || '') + (a.lastCheckInTime ? '（最終 ' + esc(a.lastCheckInTime) + '）' : '') +
+      '<br>チェックアウト ' + fmtDate(a.checkOutDate) + ' ' + esc(a.checkOutTime || '') +
+      (a.room ? '<br>部屋番号 ' + esc(a.room) : '') + (a.memo ? '<br>' + esc(a.memo) : '') + '</div>' +
+      '<div class="seg-btns"><button class="btn sub small" onclick="openAccomEditor(\'' + a.id + '\')">編集</button><button class="btn danger small" onclick="deleteAccom(\'' + a.id + '\')">削除</button></div></div>';
+  });
+  h += '<button class="btn gray block" onclick="openAccomEditor(null)">＋ 宿泊施設を追加</button></div>';
+
+  h += '<div class="card"><div class="trip-name" style="font-size:15px">🌤 天気（目的地）</div><div id="wx-box">' + wxBoxHtml(t) + '</div></div>';
+
+  if (!days.length) {
+    h += '<div class="empty">日程が未設定です。旅行情報の編集から開始日・終了日を設定してください。</div>';
+    view.innerHTML = h; return;
+  }
+  h += '<div class="chips">' + days.map(d => '<button class="chip' + (d === state.day ? ' active' : '') + '" onclick="setDay(\'' + d + '\')">' + fmtDate(d) + '</button>').join('') + '</div>';
+
+  const items = computeDay(t.id, state.day);
+  const places = items.filter(i => i.kind === 'stay' && i.title).map(i => i.title);
+  h += '<div class="tl">';
+  if (!items.length) h += '<div class="empty">この日の予定はまだありません。</div>';
+  items.forEach(it => {
+    const idx = DB.items.findIndex(x => x.id === it.id);
+    const upDown = '<button class="icon-btn" title="上へ" onclick="event.stopPropagation();moveItemPos(\'' + it.id + '\',-1)">↑</button>' +
+      '<button class="icon-btn" title="下へ" onclick="event.stopPropagation();moveItemPos(\'' + it.id + '\',1)">↓</button>';
+    if (it.kind === 'move') {
+      h += '<div class="tl-item"><div class="tl-time"><div class="arr">' + fmtMin(it._start) + '</div><div class="dep">↓ ' + fmtMin(it._end) + '</div></div>' +
+        '<div class="tl-dot move"><i></i></div>' +
+        '<div class="tl-body move" onclick="openItemEditor(\'' + it.id + '\')"><div class="tl-title">🚃 ' + esc(it.transport || '電車') + 'で移動' + (it.startMin != null ? '<span class="fixed-badge">固定</span>' : '') + '</div>' +
+        '<div class="tl-sub">' + (it.title ? esc(it.title) + ' ／ ' : '') + '所要 ' + (it.travelMin || 0) + '分' + (it.cost ? ' ／ <span class="cost">' + yen(it.cost) + '</span>' : '') + (it.memo ? '<br>' + esc(it.memo) : '') + '</div>' +
+        '<div>' + upDown + '</div></div></div>';
+    } else {
+      h += '<div class="tl-item"><div class="tl-time"><div class="arr">' + fmtMin(it._start) + '</div><div class="dep">〜 ' + fmtMin(it._end) + '</div></div>' +
+        '<div class="tl-dot"><i></i></div>' +
+        '<div class="tl-body" onclick="openItemEditor(\'' + it.id + '\')"><div class="tl-title">' + esc(it.title || '予定') + (it.startMin != null ? '<span class="fixed-badge">固定</span>' : '') + '</div>' +
+        '<div class="tl-sub">滞在 ' + (it.stayMin || 0) + '分' + (it.cost ? ' ／ <span class="cost">' + yen(it.cost) + '</span>' : '') +
+        ' ／ <a class="maplink" target="_blank" rel="noopener" onclick="event.stopPropagation()" href="' + mapsSearchUrl(it.title || '') + '">Googleマップで開く</a>' +
+        (it.memo ? '<br>' + esc(it.memo) : '') + '</div><div>' + upDown + '</div></div></div>';
+    }
+    void idx;
+  });
+  h += '</div>';
+  if (places.length >= 2) h += '<a class="btn sub block" target="_blank" rel="noopener" href="' + mapsDirUrl(places) + '">この日のルートをGoogleマップで開く</a>';
+  h += '<div class="seg-btns"><button class="btn" onclick="openItemEditor(null,\'stay\')">＋ 予定を追加</button><button class="btn sub" onclick="openItemEditor(null,\'move\')">＋ 移動を追加</button></div>';
+
+  const exps = tripExpenses(t.id).filter(e => e.date === state.day);
+  h += '<h2 class="sec">この日の費用（予定以外）</h2>';
+  if (!exps.length) h += '<div class="progress-note">宿泊費など、予定に紐づかない費用はこちらに登録できます。</div>';
+  exps.forEach(e => {
+    h += '<div class="pack-item"><div class="nm">' + esc(e.title || e.category) + ' <span class="memo">' + esc(e.category) + '</span></div><span class="cost">' + yen(e.amount) + '</span><button class="icon-btn" onclick="deleteExpense(\'' + e.id + '\')">✕</button></div>';
+  });
+  h += '<button class="btn gray block" onclick="openExpenseEditor()">＋ 費用を追加</button>';
+  view.innerHTML = h;
+}
+function setDay(d) { state.day = d; renderTripDetail(); }
+function gotoPacking(tripId) { state.tripId = null; state.tab = 'packing'; state.packTripId = tripId; render(); }
+function moveItemPos(id, dir) {
+  const it = DB.items.find(i => i.id === id); if (!it) return;
+  const dayList = dayItems(it.tripId, it.date);
+  const pos = dayList.findIndex(i => i.id === id);
+  const swapWith = dayList[pos + dir]; if (!swapWith) return;
+  const a = DB.items.findIndex(i => i.id === id), b = DB.items.findIndex(i => i.id === swapWith.id);
+  const tmp = DB.items[a]; DB.items[a] = DB.items[b]; DB.items[b] = tmp;
+  save(); renderTripDetail();
+}
+
+/* ---------- 編集モーダル ---------- */
+function openModal(html) { document.getElementById('modal-root').innerHTML = '<div class="modal-bg" onclick="if(event.target===this)closeModal()"><div class="modal">' + html + '</div></div>'; }
+function closeModal() { document.getElementById('modal-root').innerHTML = ''; }
+function val(id) { const el = document.getElementById(id); return el ? el.value.trim() : ''; }
+function num(id) { const v = parseInt(val(id), 10); return isNaN(v) ? 0 : v; }
+
+function openTripEditor(id) {
+  const t = id ? getTrip(id) : null;
+  openModal('<h3>' + (t ? '旅行情報を編集' : '新しい旅行') + '</h3>' +
+    '<label class="f">旅行名 *</label><input type="text" id="f-name" value="' + esc(t ? t.name : '') + '" placeholder="例：京都旅行">' +
+    '<label class="f">目的地</label><input type="text" id="f-dest" value="' + esc(t ? t.destination : '') + '" placeholder="例：京都">' +
+    '<div class="row2"><div><label class="f">開始日</label><input type="date" id="f-start" value="' + esc(t ? t.start : '') + '"></div>' +
+    '<div><label class="f">終了日</label><input type="date" id="f-end" value="' + esc(t ? t.end : '') + '"></div></div>' +
+    '<label class="f">予算（円・任意）</label><input type="number" id="f-budget" min="0" value="' + (t && t.budget ? t.budget : '') + '" placeholder="例：60000">' +
+    '<label class="f">メモ</label><textarea id="f-memo" placeholder="旅行のメモ">' + esc(t ? t.memo : '') + '</textarea>' +
+    '<div class="actions"><button class="btn gray" onclick="closeModal()">キャンセル</button><button class="btn" onclick="saveTrip(\'' + (id || '') + '\')">保存</button></div>');
+}
+function saveTrip(id) {
+  const name = val('f-name'); if (!name) { alert('旅行名を入力してください'); return; }
+  let start = val('f-start'), end = val('f-end');
+  if (start && end && end < start) { const tmp = start; start = end; end = tmp; }
+  const data = { name, destination: val('f-dest'), start, end, budget: num('f-budget'), memo: val('f-memo'), updatedAt: Date.now() };
+  if (id) { Object.assign(getTrip(id), data); }
+  else { const t = Object.assign({ id: uid(), createdAt: Date.now() }, data); DB.trips.push(t); id = t.id; }
+  save(); closeModal();
+  if (state.tripId || state.tab === 'trips') openTrip(id); else render();
+}
+function deleteTrip(id) {
+  if (!confirm('この旅行と、予定・費用・持ち物をすべて削除します。よろしいですか？')) return;
+  DB.trips = DB.trips.filter(t => t.id !== id);
+  DB.items = DB.items.filter(i => i.tripId !== id);
+  DB.expenses = DB.expenses.filter(e => e.tripId !== id);
+  DB.packing = DB.packing.filter(p => p.tripId !== id);
+  DB.accommodations = DB.accommodations.filter(a => a.tripId !== id);
+  save(); state.tripId = null; render();
+}
+
+function openItemEditor(id, kind) {
+  const it = id ? DB.items.find(i => i.id === id) : null;
+  const k = it ? it.kind : (kind || 'stay');
+  const catOpts = CATEGORIES.map(c => '<option value="' + c + '"' + (it && it.category === c ? ' selected' : '') + '>' + c + '</option>').join('');
+  const trOpts = TRANSPORTS.map(c => '<option value="' + c + '"' + (it && it.transport === c ? ' selected' : '') + '>' + c + '</option>').join('');
+  let fields = '';
+  if (k === 'stay') {
+    fields = '<label class="f">場所・やること *</label><input type="text" id="f-title" value="' + esc(it ? it.title : '') + '" placeholder="例：清水寺">' +
+      '<div class="row2"><div><label class="f">開始時刻（空欄=自動計算）</label><input type="time" id="f-start" value="' + (it && it.startMin != null ? minToTime(it.startMin) : '') + '"></div>' +
+      '<div><label class="f">滞在時間（分）</label><input type="number" id="f-dur" min="0" value="' + (it ? (it.stayMin || 0) : 60) + '"></div></div>' +
+      '<div class="progress-note">開始時刻を入れると、その時刻で固定されます（後続は自動で再計算）。</div>';
+  } else {
+    fields = '<label class="f">移動手段</label><select id="f-transport">' + trOpts + '</select>' +
+      '<label class="f">区間メモ（任意）</label><input type="text" id="f-title" value="' + esc(it ? it.title : '') + '" placeholder="例：京都駅 → 清水道">' +
+      '<div class="row2"><div><label class="f">出発時刻（空欄=自動計算）</label><input type="time" id="f-start" value="' + (it && it.startMin != null ? minToTime(it.startMin) : '') + '"></div>' +
+      '<div><label class="f">所要時間（分）</label><input type="number" id="f-dur" min="0" value="' + (it ? (it.travelMin || 0) : 30) + '"></div></div>';
+  }
+  openModal('<h3>' + (it ? '編集' : (k === 'stay' ? '予定を追加' : '移動を追加')) + '（' + fmtDate(state.day) + '）</h3>' + fields +
+    '<div class="row2"><div><label class="f">費用（円）</label><input type="number" id="f-cost" min="0" value="' + (it ? (it.cost || 0) : 0) + '"></div>' +
+    '<div><label class="f">費目</label><select id="f-cat">' + catOpts + '</select></div></div>' +
+    '<label class="f">メモ</label><textarea id="f-memo" placeholder="予約情報など">' + esc(it ? it.memo : '') + '</textarea>' +
+    '<div class="actions"><button class="btn gray" onclick="closeModal()">キャンセル</button><button class="btn" onclick="saveItem(\'' + (id || '') + '\',\'' + k + '\')">保存</button></div>' +
+    (it ? '<button class="btn danger block" onclick="deleteItem(\'' + it.id + '\')">この項目を削除</button>' : ''));
+  if (!it) { const s = document.getElementById('f-cat'); if (s) s.value = (k === 'move') ? '交通費' : '施設・観光費'; }
+}
+function saveItem(id, kind) {
+  const title = val('f-title');
+  if (kind === 'stay' && !title) { alert('場所・やることを入力してください'); return; }
+  const data = {
+    kind, title, startMin: timeToMin(val('f-start')),
+    cost: num('f-cost'), category: val('f-cat') || 'その他', memo: val('f-memo')
+  };
+  if (kind === 'stay') data.stayMin = num('f-dur'); else { data.travelMin = num('f-dur'); data.transport = val('f-transport') || '電車'; }
+  if (id) Object.assign(DB.items.find(i => i.id === id), data);
+  else DB.items.push(Object.assign({ id: uid(), tripId: state.tripId, date: state.day }, data));
+  const t = getTrip(state.tripId); if (t) t.updatedAt = Date.now();
+  save(); closeModal(); renderTripDetail();
+}
+function deleteItem(id) {
+  if (!confirm('この項目を削除しますか？')) return;
+  DB.items = DB.items.filter(i => i.id !== id);
+  save(); closeModal(); renderTripDetail();
+}
+function openExpenseEditor() {
+  const catOpts = CATEGORIES.map(c => '<option value="' + c + '">' + c + '</option>').join('');
+  openModal('<h3>費用を追加（' + fmtDate(state.day) + '）</h3>' +
+    '<label class="f">内容 *</label><input type="text" id="f-title" placeholder="例：ホテル代">' +
+    '<div class="row2"><div><label class="f">金額（円）</label><input type="number" id="f-amount" min="0" value="0"></div>' +
+    '<div><label class="f">費目</label><select id="f-cat">' + catOpts + '</select></div></div>' +
+    '<div class="actions"><button class="btn gray" onclick="closeModal()">キャンセル</button><button class="btn" onclick="saveExpense()">保存</button></div>');
+  const s = document.getElementById('f-cat'); if (s) s.value = '宿泊費';
+}
+function saveExpense() {
+  const title = val('f-title'); if (!title) { alert('内容を入力してください'); return; }
+  DB.expenses.push({ id: uid(), tripId: state.tripId, date: state.day, title, amount: num('f-amount'), category: val('f-cat') || 'その他' });
+  save(); closeModal(); renderTripDetail();
+}
+function deleteExpense(id) {
+  if (!confirm('この費用を削除しますか？')) return;
+  DB.expenses = DB.expenses.filter(e => e.id !== id);
+  save(); renderTripDetail();
+}
+
+/* ---------- 見つける ---------- */
+function renderDiscover() {
+  view.innerHTML = '<h2 class="sec">見つける</h2>' +
+    '<div class="note-box">おすすめ観光地の自動表示は、情報源（API）が未決定のため準備中です。今はGoogleマップ検索への導線を用意しています。気になる場所は、旅行詳細の「予定を追加」から計画に入れられます。</div>' +
+    '<div class="card"><label class="f" style="margin-top:0">エリア・キーワード</label>' +
+    '<input type="text" id="d-q" placeholder="例：京都 観光スポット">' +
+    '<button class="btn block" onclick="discoverSearch()">Googleマップで探す</button></div>';
+}
+function discoverSearch() {
+  const q = val('d-q'); if (!q) { alert('キーワードを入力してください'); return; }
+  window.open(mapsSearchUrl(q), '_blank');
+}
+
+/* ---------- 持ち物 ---------- */
+function renderPacking() {
+  if (!DB.trips.length) { view.innerHTML = '<h2 class="sec">持ち物</h2><div class="empty">先に旅行を作成してください。</div>'; return; }
+  if (!state.packTripId || !getTrip(state.packTripId)) state.packTripId = DB.trips[0].id;
+  const t = getTrip(state.packTripId);
+  const list = DB.packing.filter(p => p.tripId === t.id);
+  const done = list.filter(p => p.checked).length;
+  let h = '<h2 class="sec">持ち物リスト</h2><div class="chips">' +
+    DB.trips.map(x => '<button class="chip' + (x.id === t.id ? ' active' : '') + '" onclick="state.packTripId=\'' + x.id + '\';renderPacking()">' + esc(x.name || '無題') + '</button>').join('') + '</div>';
+  h += '<div class="progress-note">' + esc(t.name) + '：' + done + ' / ' + list.length + ' 準備済み</div>';
+  list.forEach(p => {
+    h += '<div class="pack-item' + (p.checked ? ' done' : '') + '"><input type="checkbox"' + (p.checked ? ' checked' : '') + ' onchange="togglePack(\'' + p.id + '\')">' +
+      '<div class="nm">' + esc(p.name) + (p.memo ? '<div class="memo">' + esc(p.memo) + '</div>' : '') + '</div>' +
+      '<button class="icon-btn" onclick="deletePack(\'' + p.id + '\')">✕</button></div>';
+  });
+  if (!list.length) h += '<div class="empty">持ち物がまだ登録されていません。</div>';
+  h += '<div class="card"><label class="f" style="margin-top:0">持ち物を追加</label><input type="text" id="p-name" placeholder="例：充電器">' +
+    '<label class="f">メモ（任意）</label><input type="text" id="p-memo" placeholder="">' +
+    '<button class="btn block" onclick="addPack()">追加</button></div>';
+  view.innerHTML = h;
+}
+function addPack() {
+  const name = val('p-name'); if (!name) { alert('持ち物名を入力してください'); return; }
+  DB.packing.push({ id: uid(), tripId: state.packTripId, name, memo: val('p-memo'), checked: false });
+  save(); renderPacking();
+}
+function togglePack(id) { const p = DB.packing.find(x => x.id === id); if (p) { p.checked = !p.checked; save(); renderPacking(); } }
+function deletePack(id) { DB.packing = DB.packing.filter(p => p.id !== id); save(); renderPacking(); }
+
+/* ---------- 設定 ---------- */
+function renderSettings() {
+  view.innerHTML = '<h2 class="sec">設定</h2>' +
+    '<div class="card"><div class="trip-name" style="font-size:15px">データ管理</div>' +
+    '<div class="trip-meta">データはこの端末のブラウザ内に保存されています（アカウント・同期は今後の対応）。</div>' +
+    '<button class="btn sub block" onclick="exportData()">データをエクスポート（JSON）</button>' +
+    '<label class="btn gray block" style="margin-top:10px">データをインポート<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
+    '<button class="btn danger block" onclick="wipeData()">全データを削除</button></div>' +
+    '<div class="card"><div class="trip-name" style="font-size:15px">アプリ情報</div>' +
+    '<div class="trip-meta">TabiLog v1.1（プロトタイプ）<br>対応済み：旅行管理／スケジュール（予定・移動の分離、時刻の自動計算）／費用・予算／持ち物／宿泊施設／天気（Open-Meteo）／計画表の印刷／Googleマップ連携（リンク）<br>今後：アカウント・共有／ルート・交通費の自動取得／通知</div></div>';
+}
+function exportData() {
+  const blob = new Blob([JSON.stringify(DB, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = 'tabilog-data.json'; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+function importData(input) {
+  const f = input.files && input.files[0]; if (!f) return;
+  const r = new FileReader();
+  r.onload = () => {
+    try {
+      const d = JSON.parse(r.result);
+      if (!d || !Array.isArray(d.trips)) throw new Error('bad format');
+      DB = { trips: d.trips || [], items: d.items || [], expenses: d.expenses || [], packing: d.packing || [], accommodations: d.accommodations || [] };
+      save(); alert('インポートしました'); state.tripId = null; state.tab = 'home'; render();
+    } catch (e) { alert('読み込めませんでした（形式が違います）'); }
+  };
+  r.readAsText(f);
+}
+function wipeData() {
+  if (!confirm('すべての旅行データを削除します。よろしいですか？')) return;
+  if (!confirm('本当に削除しますか？この操作は取り消せません。')) return;
+  DB = { trips: [], items: [], expenses: [], packing: [], accommodations: [] };
+  save(); state.tripId = null; state.tab = 'home'; render();
+}
+
+render();
+
+/* ---------- 宿泊施設 ---------- */
+function openAccomEditor(id) {
+  const a = id ? DB.accommodations.find(x => x.id === id) : null;
+  const t = getTrip(state.tripId);
+  openModal('<h3>' + (a ? '宿泊施設を編集' : '宿泊施設を追加') + '</h3>' +
+    '<label class="f">施設名 *</label><input type="text" id="a-name" value="' + esc(a ? a.name : '') + '" placeholder="例：〇〇ホテル">' +
+    '<label class="f">住所</label><input type="text" id="a-address" value="' + esc(a ? a.address : '') + '" placeholder="例：京都市東山区〇〇">' +
+    '<div class="row2"><div><label class="f">チェックイン日</label><input type="date" id="a-cidate" value="' + esc(a ? a.checkInDate : (t ? t.start : '')) + '"></div>' +
+    '<div><label class="f">チェックアウト日</label><input type="date" id="a-codate" value="' + esc(a ? a.checkOutDate : (t ? addDays(t.start, 1) : '')) + '"></div></div>' +
+    '<div class="row2"><div><label class="f">チェックイン時刻</label><input type="time" id="a-citime" value="' + esc(a ? a.checkInTime : '15:00') + '"></div>' +
+    '<div><label class="f">最終チェックイン</label><input type="time" id="a-lasttime" value="' + esc(a ? a.lastCheckInTime : '') + '"></div></div>' +
+    '<div class="row2"><div><label class="f">チェックアウト時刻</label><input type="time" id="a-cotime" value="' + esc(a ? a.checkOutTime : '10:00') + '"></div>' +
+    '<div><label class="f">部屋番号</label><input type="text" id="a-room" value="' + esc(a ? a.room : '') + '" placeholder="任意"></div></div>' +
+    '<label class="f">メモ</label><textarea id="a-memo" placeholder="予約番号・食事時間など">' + esc(a ? a.memo : '') + '</textarea>' +
+    '<div class="actions"><button class="btn gray" onclick="closeModal()">キャンセル</button><button class="btn" onclick="saveAccom(\'' + (id || '') + '\')">保存</button></div>');
+}
+function saveAccom(id) {
+  const name = val('a-name'); if (!name) { alert('施設名を入力してください'); return; }
+  const data = { name, address: val('a-address'), checkInDate: val('a-cidate'), checkOutDate: val('a-codate'), checkInTime: val('a-citime'), lastCheckInTime: val('a-lasttime'), checkOutTime: val('a-cotime'), room: val('a-room'), memo: val('a-memo') };
+  if (id) Object.assign(DB.accommodations.find(x => x.id === id), data);
+  else DB.accommodations.push(Object.assign({ id: uid(), tripId: state.tripId }, data));
+  save(); closeModal(); renderTripDetail();
+}
+function deleteAccom(id) {
+  if (!confirm('この宿泊施設を削除しますか？')) return;
+  DB.accommodations = DB.accommodations.filter(a => a.id !== id);
+  save(); renderTripDetail();
+}
+
+/* ---------- 天気（Open-Meteo、APIキー不要） ---------- */
+var WX = {};
+try { WX = JSON.parse(localStorage.getItem('tabilog_wx') || '{}'); } catch (e) { WX = {}; }
+function wxLabel(code) {
+  if (code === 0) return '☀️ 快晴';
+  if (code === 1) return '🌤 晴れ';
+  if (code === 2) return '⛅ 晴れ時々曇り';
+  if (code === 3) return '☁️ 曇り';
+  if (code === 45 || code === 48) return '🌫 霧';
+  if (code >= 51 && code <= 55) return '🌦 霧雨';
+  if (code === 56 || code === 57) return '🌧 凍る霧雨';
+  if (code >= 61 && code <= 65) return '🌧 雨';
+  if (code === 66 || code === 67) return '🌧 凍る雨';
+  if ((code >= 71 && code <= 77) || code === 85 || code === 86) return '❄️ 雪';
+  if (code >= 80 && code <= 82) return '🌦 にわか雨';
+  if (code === 95) return '⛈ 雷雨';
+  if (code === 96 || code === 99) return '⛈ 雷雨（雹）';
+  return '—';
+}
+function wxBoxHtml(t) {
+  const w = WX[t.id];
+  if (!t.destination) return '<div class="trip-meta">目的地が未設定です。旅行情報に目的地を入れると天気を取得できます。</div>';
+  if (!w) return '<div class="trip-meta">「' + esc(t.destination) + '」の予報をOpen-Meteoから取得します。</div><button class="btn sub block" onclick="fetchWeather(\'' + t.id + '\')">天気を取得</button>';
+  if (w.error) return '<div class="trip-meta">' + esc(w.error) + '</div><button class="btn sub block" onclick="fetchWeather(\'' + t.id + '\')">再取得</button>';
+  let h = '<div class="trip-meta">' + esc(w.placeName || t.destination) + ' の予報（取得：' + esc(w.fetchedOn) + '）</div>';
+  w.days.forEach(d => {
+    h += '<div class="kv"><span class="k">' + fmtDate(d.date) + '</span><span class="v">' + wxLabel(d.code) + ' ' + (d.tmax != null ? Math.round(d.tmax) + '°' : '--') + ' / ' + (d.tmin != null ? Math.round(d.tmin) + '°' : '--') + (d.pop != null ? '（降水 ' + d.pop + '%）' : '') + '</span></div>';
+  });
+  h += '<button class="btn gray block" onclick="fetchWeather(\'' + t.id + '\')">天気を更新</button>';
+  return h;
+}
+async function fetchWeather(tripId) {
+  const t = getTrip(tripId); if (!t || !t.destination) return;
+  const box = document.getElementById('wx-box');
+  if (box) box.innerHTML = '<div class="trip-meta">取得中…</div>';
+  try {
+    const g = await (await fetch('https://geocoding-api.open-meteo.com/v1/search?name=' + encodeURIComponent(t.destination) + '&count=1&language=ja&format=json')).json();
+    if (!g.results || !g.results.length) throw new Error('目的地が見つかりませんでした');
+    const p = g.results[0];
+    const url = 'https://api.open-meteo.com/v1/forecast?latitude=' + p.latitude + '&longitude=' + p.longitude +
+      '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=Asia%2FTokyo&start_date=' + t.start + '&end_date=' + t.end;
+    const f = await (await fetch(url)).json();
+    if (!f.daily || !f.daily.time) throw new Error('予報の提供範囲外です（出発が近づいたら表示されます）');
+    WX[tripId] = {
+      placeName: (p.name || '') + (p.admin1 ? '（' + p.admin1 + '）' : ''), fetchedOn: todayStr(),
+      days: f.daily.time.map((d, i) => ({ date: d, code: f.daily.weather_code[i], tmax: f.daily.temperature_2m_max[i], tmin: f.daily.temperature_2m_min[i], pop: f.daily.precipitation_probability_max ? f.daily.precipitation_probability_max[i] : null }))
+    };
+  } catch (e) {
+    WX[tripId] = { error: '天気を取得できませんでした：' + (e && e.message ? e.message : '通信エラー') };
+  }
+  try { localStorage.setItem('tabilog_wx', JSON.stringify(WX)); } catch (e) { /* ignore */ }
+  if (state.tripId === tripId) renderTripDetail();
+}
+
+/* ---------- 計画表（印刷用） ---------- */
+function openPrintView(tripId) {
+  const t = getTrip(tripId); if (!t) return;
+  const days = tripDays(t);
+  const total = tripTotalCost(tripId);
+  const byCat = tripCostByCategory(tripId);
+  const accoms = DB.accommodations.filter(a => a.tripId === tripId);
+  const packs = DB.packing.filter(p => p.tripId === tripId);
+  let h = '<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8"><title>' + esc(t.name) + ' - 旅行計画表</title>' +
+    '<style>body{font-family:sans-serif;color:#222;margin:24px}h1{font-size:22px;margin:0 0 4px}h2{font-size:16px;border-bottom:2px solid #0e7c86;padding-bottom:3px;margin:22px 0 8px}.meta{color:#555;font-size:13px}table{width:100%;border-collapse:collapse;font-size:13.5px}td,th{border-bottom:1px solid #ddd;padding:5px 6px;text-align:left;vertical-align:top}.time{white-space:nowrap;font-weight:700}.move{color:#345;background:#f2f6fb}.sum td{border:none;padding:2px 6px}@media print{button{display:none}}</style></head><body>' +
+    '<button onclick="window.print()">🖨 印刷する</button>' +
+    '<h1>' + esc(t.name || '旅行計画') + '</h1><div class="meta">' +
+    (t.destination ? '目的地：' + esc(t.destination) + ' ／ ' : '') + (t.start ? '期間：' + fmtDate(t.start) + ' 〜 ' + fmtDate(t.end) : '') +
+    (t.memo ? '<br>' + esc(t.memo) : '') + '</div>';
+  h += '<h2>費用</h2><table class="sum"><tr><td>合計</td><td><b>' + yen(total) + '</b></td></tr>' +
+    (t.budget ? '<tr><td>予算</td><td>' + yen(t.budget) + '（残り ' + yen(t.budget - total) + '）</td></tr>' : '') +
+    Object.keys(byCat).sort().map(c => byCat[c] ? '<tr><td>' + esc(c) + '</td><td>' + yen(byCat[c]) + '</td></tr>' : '').join('') + '</table>';
+  if (accoms.length) {
+    h += '<h2>宿泊</h2>' + accoms.map(a => '<div style="font-size:13.5px;margin-bottom:6px"><b>' + esc(a.name) + '</b> ' + esc(a.address || '') + '<br>チェックイン ' + fmtDate(a.checkInDate) + ' ' + esc(a.checkInTime || '') + (a.lastCheckInTime ? '（最終 ' + esc(a.lastCheckInTime) + '）' : '') + ' ／ チェックアウト ' + fmtDate(a.checkOutDate) + ' ' + esc(a.checkOutTime || '') + (a.room ? ' ／ 部屋 ' + esc(a.room) : '') + (a.memo ? '<br>' + esc(a.memo) : '') + '</div>').join('');
+  }
+  days.forEach(d => {
+    const items = computeDay(tripId, d);
+    const exps = tripExpenses(tripId).filter(e => e.date === d);
+    h += '<h2>' + fmtDate(d) + '</h2>';
+    if (!items.length && !exps.length) { h += '<div class="meta">予定なし</div>'; return; }
+    h += '<table>' + items.map(it => it.kind === 'move'
+      ? '<tr class="move"><td class="time">' + fmtMin(it._start) + '〜' + fmtMin(it._end) + '</td><td>🚃 ' + esc(it.transport || '電車') + 'で移動' + (it.title ? '（' + esc(it.title) + '）' : '') + '</td><td>' + (it.travelMin || 0) + '分</td><td>' + (it.cost ? yen(it.cost) : '') + '</td></tr>'
+      : '<tr><td class="time">' + fmtMin(it._start) + '〜' + fmtMin(it._end) + '</td><td><b>' + esc(it.title || '予定') + '</b>' + (it.memo ? '<br><span class="meta">' + esc(it.memo) + '</span>' : '') + '</td><td>滞在' + (it.stayMin || 0) + '分</td><td>' + (it.cost ? yen(it.cost) : '') + '</td></tr>').join('') + '</table>';
+    if (exps.length) h += '<div style="font-size:13.5px;margin-top:4px">' + exps.map(e => esc(e.title) + '（' + esc(e.category) + '）' + yen(e.amount)).join(' ／ ') + '</div>';
+  });
+  if (packs.length) h += '<h2>持ち物</h2><div style="font-size:13.5px">' + packs.map(p => (p.checked ? '☑ ' : '☐ ') + esc(p.name)).join('　') + '</div>';
+  h += '</body></html>';
+  const w = window.open('', '_blank');
+  if (!w) { alert('ポップアップがブロックされました。ブラウザの設定で許可してください'); return; }
+  w.document.write(h); w.document.close(); w.focus();
+}

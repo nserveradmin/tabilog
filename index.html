@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>TabiLog - 旅行計画</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="app-header">
+  <div class="logo">🧳 TabiLog</div>
+  <div class="header-sub">旅行計画・管理</div>
+</header>
+
+<main id="view"></main>
+
+<nav class="tabbar">
+  <button data-tab="home" class="tab active"><span class="tab-ico">🏠</span>ホーム</button>
+  <button data-tab="trips" class="tab"><span class="tab-ico">🗺️</span>旅行</button>
+  <button data-tab="discover" class="tab"><span class="tab-ico">🔍</span>見つける</button>
+  <button data-tab="packing" class="tab"><span class="tab-ico">🎒</span>持ち物</button>
+  <button data-tab="settings" class="tab"><span class="tab-ico">⚙️</span>設定</button>
+</nav>
+
+<div id="modal-root"></div>
+<script src="app.js"></script>
+</body>
+</html>
