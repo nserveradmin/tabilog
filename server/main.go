@@ -1,4 +1,4 @@
-// TabiLog サーバー v2.0
+// TabiLog サーバー v2.1
 // Go + SQLite 単一バイナリ。アカウント認証（JWT/bcrypt）、旅行の保存と共有（役割ベース権限）を提供する。
 // フロントエンドは ./web から静的配信し、/api/* を API として処理する（1プロセス構成）。
 package main
@@ -16,7 +16,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,11 +30,14 @@ import (
 const maxBodyBytes = 12 << 20 // 12MB
 
 type Server struct {
-	db           *sql.DB
-	jwtKey       []byte
-	publicBase   string
-	loginLimiter *rateLimiter
-	regLimiter   *rateLimiter
+	db             *sql.DB
+	jwtKey         []byte
+	publicBase     string
+	loginLimiter   *rateLimiter
+	regLimiter     *rateLimiter
+	googleID       string
+	googleSecret   string
+	googleRedirect string
 }
 
 type ctxKey string
@@ -183,6 +188,45 @@ func userID(r *http.Request) string {
 	return v
 }
 
+/* ---------- 署名付き state（OAuth 用、HMAC + 10分有効） ---------- */
+
+func (s *Server) signState(payload string) string {
+	exp := time.Now().Add(10 * time.Minute).Unix()
+	body := payload + "|" + strconv.FormatInt(exp, 10)
+	mac := hmac.New(sha256.New, s.jwtKey)
+	mac.Write([]byte(body))
+	return base64.RawURLEncoding.EncodeToString([]byte(body)) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) verifyState(state string) (string, bool) {
+	parts := strings.Split(state, ".")
+	if len(parts) != 2 {
+		return "", false
+	}
+	body, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return "", false
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", false
+	}
+	mac := hmac.New(sha256.New, s.jwtKey)
+	mac.Write(body)
+	if subtle.ConstantTimeCompare(sig, mac.Sum(nil)) != 1 {
+		return "", false
+	}
+	idx := strings.LastIndex(string(body), "|")
+	if idx < 0 {
+		return "", false
+	}
+	exp, err := strconv.ParseInt(string(body)[idx+1:], 10, 64)
+	if err != nil || time.Now().Unix() > exp {
+		return "", false
+	}
+	return string(body)[:idx], true
+}
+
 /* ---------- 認証API ---------- */
 
 type userOut struct {
@@ -270,6 +314,139 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"token": s.issueToken(u.ID), "user": u})
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	var u userOut
+	err := s.db.QueryRow(`SELECT id, nickname, email FROM users WHERE id=?`, userID(r)).Scan(&u.ID, &u.Nickname, &u.Email)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "ユーザーが見つかりません")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"user": u})
+}
+
+/* ---------- Google ログイン（環境変数が未設定なら無効） ---------- */
+
+func (s *Server) googleEnabled() bool {
+	return s.googleID != "" && s.googleSecret != ""
+}
+
+func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]interface{}{"googleEnabled": s.googleEnabled()})
+}
+
+func (s *Server) handleGoogleStart(w http.ResponseWriter, r *http.Request) {
+	if !s.googleEnabled() {
+		writeErr(w, http.StatusServiceUnavailable, "Googleログインは未設定です")
+		return
+	}
+	q := url.Values{}
+	q.Set("client_id", s.googleID)
+	q.Set("redirect_uri", s.googleRedirect)
+	q.Set("response_type", "code")
+	q.Set("scope", "openid email profile")
+	q.Set("state", s.signState("glogin"))
+	q.Set("access_type", "online")
+	q.Set("prompt", "select_account")
+	http.Redirect(w, r, "https://accounts.google.com/o/oauth2/v2/auth?"+q.Encode(), http.StatusFound)
+}
+
+func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
+	if !s.googleEnabled() {
+		writeErr(w, http.StatusServiceUnavailable, "Googleログインは未設定です")
+		return
+	}
+	fail := func(msg string) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte("<!DOCTYPE html><html lang=\"ja\"><head><meta charset=\"UTF-8\"><title>ログイン失敗</title></head><body><p>" + msg + "</p><p><a href=\"/\">TabiLog に戻る</a></p></body></html>"))
+	}
+	if r.URL.Query().Get("error") != "" {
+		fail("Googleログインがキャンセルされました")
+		return
+	}
+	payload, ok := s.verifyState(r.URL.Query().Get("state"))
+	if !ok || payload != "glogin" {
+		fail("ログインの検証に失敗しました。もう一度お試しください")
+		return
+	}
+	code := r.URL.Query().Get("code")
+	if code == "" {
+		fail("認可コードが取得できませんでした")
+		return
+	}
+	client := &http.Client{Timeout: 15 * time.Second}
+	form := url.Values{}
+	form.Set("code", code)
+	form.Set("client_id", s.googleID)
+	form.Set("client_secret", s.googleSecret)
+	form.Set("redirect_uri", s.googleRedirect)
+	form.Set("grant_type", "authorization_code")
+	tokResp, err := client.PostForm("https://oauth2.googleapis.com/token", form)
+	if err != nil {
+		fail("Googleとの通信に失敗しました")
+		return
+	}
+	var tok struct {
+		AccessToken string `json:"access_token"`
+		Error       string `json:"error"`
+	}
+	err = func() error {
+		defer tokResp.Body.Close()
+		return json.NewDecoder(tokResp.Body).Decode(&tok)
+	}()
+	if err != nil || tok.AccessToken == "" {
+		fail("Googleログインに失敗しました")
+		return
+	}
+	uiReq, err := http.NewRequest("GET", "https://openidconnect.googleapis.com/v1/userinfo", nil)
+	if err != nil {
+		fail("Googleログインに失敗しました")
+		return
+	}
+	uiReq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	uiResp, err := client.Do(uiReq)
+	if err != nil {
+		fail("Googleとの通信に失敗しました")
+		return
+	}
+	var info struct {
+		Email string `json:"email"`
+		Name  string `json:"name"`
+	}
+	err = func() error {
+		defer uiResp.Body.Close()
+		return json.NewDecoder(uiResp.Body).Decode(&info)
+	}()
+	if err != nil || info.Email == "" {
+		fail("Googleアカウントのメールアドレスが取得できませんでした")
+		return
+	}
+	email := strings.ToLower(strings.TrimSpace(info.Email))
+	var u userOut
+	err = s.db.QueryRow(`SELECT id, nickname, email FROM users WHERE email=?`, email).Scan(&u.ID, &u.Nickname, &u.Email)
+	if err != nil {
+		/* 新規ユーザー：Google の表示名をニックネームにし、同意日時は callback 通過時点で記録する */
+		nickname := truncRunes(strings.TrimSpace(info.Name), 50)
+		if nickname == "" {
+			nickname = strings.Split(email, "@")[0]
+		}
+		hash, herr := bcrypt.GenerateFromPassword([]byte(randomID("g_") + randomID("g_")), bcrypt.DefaultCost)
+		if herr != nil {
+			fail("サーバーエラーが発生しました")
+			return
+		}
+		now := time.Now().Unix()
+		u = userOut{ID: randomID("u_"), Nickname: nickname, Email: email}
+		if _, err := s.db.Exec(`INSERT INTO users(id, nickname, email, password_hash, agreed_at, created_at) VALUES(?,?,?,?,?,?)`,
+			u.ID, u.Nickname, u.Email, string(hash), now, now); err != nil {
+			fail("サーバーエラーが発生しました")
+			return
+		}
+	}
+	base := strings.TrimSuffix(s.publicBase, "/")
+	http.Redirect(w, r, base+"/#token="+s.issueToken(u.ID), http.StatusFound)
 }
 
 /* ---------- 旅行API ---------- */
@@ -748,11 +925,14 @@ func main() {
 	}
 
 	s := &Server{
-		db:           db,
-		jwtKey:       []byte(jwtKey),
-		publicBase:   envOr("PUBLIC_BASE_URL", ""),
-		loginLimiter: newRateLimiter(),
-		regLimiter:   newRateLimiter(),
+		db:             db,
+		jwtKey:         []byte(jwtKey),
+		publicBase:     envOr("PUBLIC_BASE_URL", ""),
+		loginLimiter:   newRateLimiter(),
+		regLimiter:     newRateLimiter(),
+		googleID:       os.Getenv("GOOGLE_CLIENT_ID"),
+		googleSecret:   os.Getenv("GOOGLE_CLIENT_SECRET"),
+		googleRedirect: envOr("GOOGLE_REDIRECT_URL", "https://nserver.taila9210d.ts.net/tabilog/auth/google/callback"),
 	}
 
 	mux := http.NewServeMux()
@@ -761,6 +941,10 @@ func main() {
 	})
 	mux.HandleFunc("POST /api/auth/register", s.handleRegister)
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
+	mux.HandleFunc("GET /api/auth/me", s.auth(s.handleMe))
+	mux.HandleFunc("GET /api/config", s.handleConfig)
+	mux.HandleFunc("GET /auth/google/start", s.handleGoogleStart)
+	mux.HandleFunc("GET /auth/google/callback", s.handleGoogleCallback)
 	mux.HandleFunc("GET /api/trips", s.auth(s.handleListTrips))
 	mux.HandleFunc("POST /api/trips", s.auth(s.handleCreateTrip))
 	mux.HandleFunc("PUT /api/trips/{id}", s.auth(s.handleUpdateTrip))

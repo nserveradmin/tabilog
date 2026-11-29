@@ -4,6 +4,15 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>TabiLog - 旅行計画</title>
+<script>
+/* /tabilog のように末尾スラッシュなしで開かれても、相対パスが正しく解決されるよう base を動的に設定する */
+(function () {
+  var p = location.pathname;
+  var base = p.endsWith('/') ? p : (p.split('/').pop().indexOf('.') >= 0 ? p.slice(0, p.lastIndexOf('/') + 1) : p + '/');
+  document.write('<base href="' + base + '">');
+})();
+</script>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🧳</text></svg>">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>

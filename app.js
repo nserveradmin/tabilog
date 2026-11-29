@@ -151,6 +151,8 @@ function renderTripDetail() {
     '<button class="btn sub small" onclick="gotoPacking(\'' + t.id + '\')">🎒 持ち物</button>' +
     (isOwnerTrip ? '<button class="btn danger small" onclick="deleteTrip(\'' + t.id + '\')">削除</button>' : '') + '</div></div>';
 
+  h += nextBannerHtml(t);
+
   h += '<div class="card"><div class="kv"><span class="k">費用合計</span><span class="v">' + yen(total) + '</span></div>';
   if (t.budget) {
     const pct = Math.min(100, Math.round(total / t.budget * 100));
@@ -185,6 +187,8 @@ function renderTripDetail() {
   }
   h += '<div class="chips">' + days.map(d => '<button class="chip' + (d === state.day ? ' active' : '') + '" onclick="setDay(\'' + d + '\')">' + fmtDate(d) + '</button>').join('') + '</div>';
 
+  if (editable && state.day === todayStr()) h += '<button class="btn sub block" style="margin-bottom:10px" onclick="openDelayModal()">⏰ 遅延を反映</button>';
+
   if (hasGmapsKey()) {
     h += '<button class="btn gray block" style="margin-bottom:10px" onclick="toggleDayMap()">🗺 地図を' + (state.showMap ? '隠す' : '表示') + '</button>';
     if (state.showMap) h += '<div id="day-map" class="day-map"></div><div id="day-map-msg" class="progress-note"></div>';
@@ -202,7 +206,7 @@ function renderTripDetail() {
       h += '<div class="tl-item"><div class="tl-time"><div class="arr">' + fmtMin(it._start) + '</div><div class="dep">↓ ' + fmtMin(it._end) + '</div></div>' +
         '<div class="tl-dot move"><i></i></div>' +
         '<div class="tl-body move" onclick="openItemEditor(\'' + it.id + '\')"><div class="tl-title">🚃 ' + esc(it.transport || '電車') + 'で移動' + (it.startMin != null ? '<span class="fixed-badge">固定</span>' : '') + (it.durAuto ? '<span class="auto-badge">自動</span>' : '') + '</div>' +
-        '<div class="tl-sub">' + (it.title ? esc(it.title) + ' ／ ' : '') + '所要 ' + (it.travelMin || 0) + '分' + (it.distanceKm ? ' ／ 約' + it.distanceKm + 'km' : '') + (it.cost ? ' ／ <span class="cost">' + yen(it.cost) + '</span>' : '') + (it.memo ? '<br>' + esc(it.memo) : '') + '</div>' +
+        '<div class="tl-sub">' + (it.title ? esc(it.title) + ' ／ ' : '') + '所要 ' + (it.travelMin || 0) + '分' + (it.distanceKm ? ' ／ 約' + it.distanceKm + 'km' : '') + (it.cost ? ' ／ <span class="cost">' + yen(it.cost) + '</span>' : '') + (it.memo ? '<br>' + esc(it.memo) : '') + (it.flightNo ? '<br>✈ ' + esc(it.flightNo) : '') + (it.flightInfo ? '<br>' + esc(it.flightInfo) : '') + '</div>' +
         '<div>' + upDown + '</div>' +
         (editable && hasGmapsKey() ? '<div style="margin-top:6px"><button class="btn sub small" onclick="event.stopPropagation();fetchMoveDuration(\'' + it.id + '\')">所要時間を取得</button></div>' : '') +
         '</div></div>';
@@ -303,11 +307,17 @@ function openItemEditor(id, kind) {
       '<div><label class="f">滞在時間（分）</label><input type="number" id="f-dur" min="0" value="' + (it ? (it.stayMin || 0) : 60) + '"></div></div>' +
       '<div class="progress-note">開始時刻を入れると、その時刻で固定されます（後続は自動で再計算）。</div>';
   } else {
-    fields = '<label class="f">移動手段</label><select id="f-transport">' + trOpts + '</select>' +
+    editingFlightInfo = it ? (it.flightInfo || '') : '';
+    fields = '<label class="f">移動手段</label><select id="f-transport" onchange="toggleFlightFields()">' + trOpts + '</select>' +
       '<label class="f">区間メモ（任意）</label><input type="text" id="f-title" value="' + esc(it ? it.title : '') + '" placeholder="例：京都駅 → 清水道">' +
       '<div class="row2"><div><label class="f">出発時刻（空欄=自動計算）</label><input type="time" id="f-start" value="' + (it && it.startMin != null ? minToTime(it.startMin) : '') + '"></div>' +
       '<div><label class="f">所要時間（分）</label><input type="number" id="f-dur" min="0" value="' + (it ? (it.travelMin || 0) : 30) + '"></div></div>' +
-      (it && it.durAuto ? '<div class="progress-note">所要時間は自動取得した値です。変更すると手動設定として保護され、まとめて取得では上書きされません。</div>' : '');
+      (it && it.durAuto ? '<div class="progress-note">所要時間は自動取得した値です。変更すると手動設定として保護され、まとめて取得では上書きされません。</div>' : '') +
+      '<div id="f-flight-wrap" style="display:none">' +
+      '<label class="f">便名（例：NH105）</label><input type="text" id="f-flightno" value="' + esc(it ? (it.flightNo || '') : '') + '" placeholder="例：NH105">' +
+      '<div class="progress-note" id="f-flightinfo">' + esc(it ? (it.flightInfo || '') : '') + '</div>' +
+      (hasAviationKey() ? '<button class="btn sub small" onclick="fetchFlightInfo()">運航情報を取得</button>' : '<div class="progress-note">運航情報の取得には、設定タブで Aviationstack APIキー の設定が必要です。</div>') +
+      '</div>';
   }
   openModal('<h3>' + (it ? '編集' : (k === 'stay' ? '予定を追加' : '移動を追加')) + '（' + fmtDate(state.day) + '）</h3>' + fields +
     '<div class="row2"><div><label class="f">費用（円）</label><input type="number" id="f-cost" min="0" value="' + (it ? (it.cost || 0) : 0) + '"></div>' +
@@ -316,6 +326,7 @@ function openItemEditor(id, kind) {
     '<div class="actions"><button class="btn gray" onclick="closeModal()">キャンセル</button><button class="btn" onclick="saveItem(\'' + (id || '') + '\',\'' + k + '\')">保存</button></div>' +
     (it ? '<button class="btn danger block" onclick="deleteItem(\'' + it.id + '\')">この項目を削除</button>' : ''));
   if (!it) { const s = document.getElementById('f-cat'); if (s) s.value = (k === 'move') ? '交通費' : '施設・観光費'; }
+  toggleFlightFields();
 }
 function saveItem(id, kind) {
   const title = val('f-title');
@@ -327,6 +338,7 @@ function saveItem(id, kind) {
   if (kind === 'stay') data.stayMin = num('f-dur');
   else {
     data.travelMin = num('f-dur'); data.transport = val('f-transport') || '電車';
+    if (data.transport === '飛行機') { data.flightNo = val('f-flightno'); data.flightInfo = editingFlightInfo || ''; }
     /* 所要時間を手動で変更したら durAuto=false（自動取得で上書きしない）。新規作成も手動扱い */
     const oldItem = id ? DB.items.find(i => i.id === id) : null;
     if (!oldItem || (oldItem.travelMin || 0) !== data.travelMin) data.durAuto = false;
@@ -368,11 +380,15 @@ function deleteExpense(id) {
 let discoverResults = [];
 function renderDiscover() {
   if (hasGmapsKey()) {
+    const dt = discoverTargetTrip();
+    const chips = dt ? '<div class="progress-note" style="margin-bottom:2px">「' + esc(dt.name || '旅行') + '」の目的地のおすすめ検索</div><div class="chips">' +
+      ['観光スポット', 'グルメ', 'ホテル'].map(k => { const q = dt.destination + ' ' + k; return '<button class="chip" data-q="' + esc(q) + '" onclick="discoverChip(this)">' + esc(q) + '</button>'; }).join('') + '</div>' : '';
     view.innerHTML = '<h2 class="sec">見つける</h2>' +
       '<div class="card"><label class="f" style="margin-top:0">エリア・キーワード</label>' +
       '<input type="text" id="d-q" placeholder="例：京都 観光スポット">' +
       '<button class="btn block" onclick="discoverPlacesSearch()">スポットを検索</button>' +
       '<div class="progress-note">Google Places で検索します。気になる場所はそのまま旅行の予定に追加できます。</div></div>' +
+      chips +
       '<div id="d-results"></div>';
     return;
   }
@@ -423,14 +439,20 @@ function deletePack(id) { const p = DB.packing.find(x => x.id === id); if (p && 
 /* ---------- 設定 ---------- */
 function renderSettings() {
   const gk = gmapsKey();
+  const ak = aviationKey();
   view.innerHTML = '<h2 class="sec">設定</h2>' +
     accountCardHtml() +
+    notifyCardHtml() +
     '<div class="card"><div class="trip-name" style="font-size:15px">Google Maps APIキー</div>' +
     '<div class="trip-meta">状態：' + (gk ? '設定済み' : '未設定') + '<br>キーを設定すると、見つけるタブのスポット検索、移動の所要時間の自動取得、旅行詳細の地図表示が有効になります。</div>' +
     '<label class="f">APIキー</label><input type="password" id="g-key" value="' + esc(gk) + '" placeholder="AIza..." autocomplete="off">' +
     '<div class="seg-btns"><button class="btn" onclick="saveGmapsKey()">保存</button><button class="btn sub" onclick="testGmapsKey()">接続テスト</button></div>' +
     (gk ? '<button class="btn danger block" onclick="clearGmapsKey()">キーを削除</button>' : '') +
     '<div id="g-test-result" class="progress-note"></div>' +
+    '<div style="border-top:1px solid var(--line);margin-top:14px;padding-top:4px"><div class="trip-name" style="font-size:14px">Aviationstack APIキー（航空便情報）</div>' +
+    '<div class="trip-meta">状態：' + (ak ? '設定済み' : '未設定') + '<br>キーを設定すると、飛行機の移動で便名から運航情報（航空会社・出発/到着空港・予定時刻・ステータス）を取得できます。</div>' +
+    '<label class="f">APIキー</label><input type="password" id="av-key" value="' + esc(ak) + '" placeholder="access key" autocomplete="off">' +
+    '<div class="seg-btns"><button class="btn" onclick="saveAviationKey()">保存</button>' + (ak ? '<button class="btn danger" onclick="clearAviationKey()">キーを削除</button>' : '') + '</div></div>' +
     '<div class="progress-note">※ キーはこのブラウザ内にのみ保存されます。外部サーバーには送信されません。</div></div>' +
     '<div class="card"><div class="trip-name" style="font-size:15px">データ管理</div>' +
     '<div class="trip-meta">データはこの端末のブラウザ内に保存され、ログイン中はサーバーと自動で同期されます。</div>' +
@@ -438,7 +460,7 @@ function renderSettings() {
     '<label class="btn gray block" style="margin-top:10px">データをインポート<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<button class="btn danger block" onclick="wipeData()">全データを削除</button></div>' +
     '<div class="card"><div class="trip-name" style="font-size:15px">アプリ情報</div>' +
-    '<div class="trip-meta">TabiLog v2.0<br>対応済み：旅行管理／スケジュール（予定・移動の分離、時刻の自動計算）／費用・予算／持ち物／宿泊施設／天気（Open-Meteo）／計画表の印刷／Googleマップ連携（リンク）／Google Maps API連携（APIキー設定時：スポット検索・所要時間の自動取得・地図表示）／アカウント・サーバー同期・共有（役割：オーナー/管理者/編集者/閲覧者）<br>今後：交通費の自動取得／通知</div></div>';
+    '<div class="trip-meta">TabiLog v2.1<br>対応済み：旅行管理／スケジュール（予定・移動の分離、時刻の自動計算）／費用・予算／持ち物／宿泊施設／天気（Open-Meteo）／計画表の印刷／Googleマップ連携（リンク）／Google Maps API連携（APIキー設定時：スポット検索・所要時間と運賃の自動取得・地図表示）／アカウント・サーバー同期・共有（役割：オーナー/管理者/編集者/閲覧者）／Googleログイン（サーバー設定時）／通知（予定・チェックイン）／遅延時の再計算・調整提案／航空便情報（Aviationstackキー設定時）</div></div>';
 }
 function exportData() {
   const blob = new Blob([JSON.stringify(DB, null, 2)], { type: 'application/json' });
@@ -725,45 +747,56 @@ function moveEndpoints(dayList, itemId) {
   if (!origin || !destination) return null;
   return { origin, destination };
 }
+/* 戻り値：{ok:bool, fare:{value,text}|null}。Directions の route に fare が含まれていれば費用にも反映する */
 function fetchDurationForItem(item) {
   const mode = travelModeFor(item.transport || '電車');
-  if (!mode) return Promise.resolve(false);
+  if (!mode) return Promise.resolve({ ok: false, fare: null });
   const dayList = computeDay(item.tripId, item.date);
   const ep = moveEndpoints(dayList, item.id);
-  if (!ep) return Promise.resolve(false);
+  if (!ep) return Promise.resolve({ ok: false, fare: null });
   return loadGmaps().then(() => new Promise(resolve => {
     const svc = new google.maps.DirectionsService();
     svc.route({ origin: ep.origin, destination: ep.destination, travelMode: google.maps.TravelMode[mode] }, (res, status) => {
-      if (status !== 'OK' || !res || !res.routes || !res.routes.length) { resolve(false); return; }
+      if (status !== 'OK' || !res || !res.routes || !res.routes.length) { resolve({ ok: false, fare: null }); return; }
       const leg = res.routes[0].legs && res.routes[0].legs[0];
-      if (!leg || !leg.duration) { resolve(false); return; }
+      if (!leg || !leg.duration) { resolve({ ok: false, fare: null }); return; }
       item.travelMin = Math.max(1, Math.round(leg.duration.value / 60));
       item.durAuto = true;
       if (leg.distance) item.distanceKm = Math.round(leg.distance.value / 100) / 10;
-      resolve(true);
+      let fare = null;
+      const rf = res.routes[0].fare;
+      if (rf && rf.value) {
+        fare = { value: Math.round(rf.value), text: rf.text || '' };
+        item.cost = fare.value;
+        item.category = '交通費';
+      }
+      resolve({ ok: true, fare });
     });
-  })).catch(() => false);
+  })).catch(() => ({ ok: false, fare: null }));
 }
 async function fetchMoveDuration(id) {
   const item = DB.items.find(i => i.id === id); if (!item) return;
   if (!guardEdit(getTrip(item.tripId))) return;
   if (!travelModeFor(item.transport || '電車')) { alert('この移動手段は所要時間の自動取得に対応していません'); return; }
   if (!moveEndpoints(computeDay(item.tripId, item.date), id)) { alert('前後の予定（場所）がそろっていないため取得できません'); return; }
-  const ok = await fetchDurationForItem(item);
-  if (ok) { save(); renderTripDetail(); }
+  const r = await fetchDurationForItem(item);
+  if (r.ok) {
+    save(); renderTripDetail();
+    if (r.fare) alert('所要時間を取得しました（運賃：' + yen(r.fare.value) + ' を交通費に設定しました）');
+  }
   else alert('所要時間を取得できませんでした');
 }
 async function fetchAllMoveDurations() {
   if (!guardEdit(getTrip(state.tripId))) return;
   /* durAuto===false（手動設定）の移動は絶対に上書きしない */
   const targets = dayItems(state.tripId, state.day).filter(i => i.kind === 'move' && i.durAuto !== false);
-  let done = 0, skipped = 0;
+  let done = 0, skipped = 0, fares = 0;
   for (const item of targets) {
-    const ok = await fetchDurationForItem(item);
-    if (ok) done++; else skipped++;
+    const r = await fetchDurationForItem(item);
+    if (r.ok) { done++; if (r.fare) fares++; } else skipped++;
   }
   save(); renderTripDetail();
-  alert('移動時間の取得が完了しました（取得 ' + done + ' 件／スキップ ' + skipped + ' 件）');
+  alert('移動時間の取得が完了しました（取得 ' + done + ' 件／スキップ ' + skipped + ' 件' + (fares ? '／運賃も取得 ' + fares + ' 件' : '') + '）');
 }
 
 /* ----- 旅行詳細：その日の地図表示 ----- */
@@ -1015,6 +1048,7 @@ function accountCardHtml() {
     '<label class="f">メールアドレス</label><input type="text" id="ac-email" autocomplete="email">' +
     '<label class="f">パスワード</label><input type="password" id="ac-pass" autocomplete="current-password">' +
     '<button class="btn block" onclick="doLogin()">ログイン</button>' +
+    (appConfig.googleEnabled ? '<a class="btn sub block" style="text-decoration:none" href="' + serverBase() + '/auth/google/start">Googleでログイン</a>' : '') +
     '<h3 style="margin:18px 0 2px;font-size:15px">新規登録</h3>' +
     '<label class="f">ニックネーム</label><input type="text" id="rg-name" autocomplete="nickname">' +
     '<label class="f">メールアドレス</label><input type="text" id="rg-email" autocomplete="email">' +
@@ -1181,7 +1215,292 @@ async function uploadAndShare(localId) {
   else alert('サーバーに保存できませんでした。ログイン状態を確認してください');
 }
 
-/* 起動時：ログイン済みなら静かに同期（失敗してもローカルモードで通常動作） */
-if (authToken) {
+/* ---------- 通知（v2.1） ---------- */
+const NOTIFY_LS = 'tabilog_notify';
+const NOTIFIED_LS = 'tabilog_notified';
+function notifySettings() {
+  try {
+    const s = JSON.parse(localStorage.getItem(NOTIFY_LS) || 'null');
+    if (s) return { on: !!s.on, leadMin: [10, 30, 60].indexOf(s.leadMin) >= 0 ? s.leadMin : 30 };
+  } catch (e) { /* ignore */ }
+  return { on: false, leadMin: 30 };
+}
+function storeNotifySettings(s) { try { localStorage.setItem(NOTIFY_LS, JSON.stringify(s)); } catch (e) { /* ignore */ } }
+function notifyCardHtml() {
+  const s = notifySettings();
+  const supported = ('Notification' in window);
+  const perm = supported ? Notification.permission : 'unsupported';
+  const permLabel = perm === 'granted' ? '許可済み' : (perm === 'denied' ? '拒否されています（ブラウザの設定から許可してください）' : (perm === 'default' ? '未設定' : 'このブラウザは通知に対応していません'));
+  const leadOpts = [10, 30, 60].map(m => '<option value="' + m + '"' + (s.leadMin === m ? ' selected' : '') + '>' + m + '分前</option>').join('');
+  return '<div class="card"><div class="trip-name" style="font-size:15px">通知</div>' +
+    '<div class="trip-meta">アプリを開いている間、今日の予定・移動と宿泊のチェックインが近づいたら通知します。</div>' +
+    '<label class="checkline"><input type="checkbox" id="n-on"' + (s.on ? ' checked' : '') + ' onchange="onNotifyToggle()"> 通知を受け取る</label>' +
+    '<label class="f">何分前に通知するか</label><select id="n-lead" onchange="onNotifyLead()">' + leadOpts + '</select>' +
+    '<div class="trip-meta" style="margin-top:10px">ブラウザの通知許可：' + permLabel + '</div>' +
+    (supported && perm !== 'granted' ? '<button class="btn sub block" onclick="requestNotifyPermission()">通知を許可する</button>' : '') +
+    '</div>';
+}
+function onNotifyToggle() { const el = document.getElementById('n-on'); const s = notifySettings(); s.on = !!(el && el.checked); storeNotifySettings(s); checkNotifications(); }
+function onNotifyLead() { const s = notifySettings(); s.leadMin = parseInt(val('n-lead'), 10) || 30; storeNotifySettings(s); }
+function requestNotifyPermission() {
+  if (!('Notification' in window)) { alert('このブラウザは通知に対応していません'); return; }
+  Notification.requestPermission().then(() => renderSettings()).catch(() => renderSettings());
+}
+function notifiedKeys() { try { return JSON.parse(localStorage.getItem(NOTIFIED_LS) || '[]'); } catch (e) { return []; } }
+function storeNotifiedKeys(keys) {
+  const today = todayStr();
+  const kept = keys.filter(k => k.indexOf(':' + today + ':') >= 0 || k.endsWith(':' + today));
+  try { localStorage.setItem(NOTIFIED_LS, JSON.stringify(kept.slice(-300))); } catch (e) { /* ignore */ }
+}
+function checkNotifications() {
+  const s = notifySettings();
+  if (!s.on) return;
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  const today = todayStr();
+  const now = new Date();
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const keys = notifiedKeys();
+  const fire = (key, body) => {
+    if (keys.indexOf(key) >= 0) return;
+    try { new Notification('TabiLog', { body }); } catch (e) { return; }
+    keys.push(key);
+  };
+  DB.trips.forEach(t => {
+    if (!t.start || !t.end || today < t.start || today > t.end) return;
+    computeDay(t.id, today).forEach(it => {
+      if (it._start == null) return;
+      if (it._start - s.leadMin <= nowMin && nowMin < it._start) {
+        const label = it.kind === 'move' ? ((it.transport || '電車') + 'で移動') : (it.title || '予定');
+        fire('i:' + t.id + ':' + today + ':' + it.id + ':' + it._start, 'まもなく：' + label + '（' + fmtMin(it._start) + '）');
+      }
+    });
+  });
+  DB.accommodations.forEach(a => {
+    if (a.checkInDate !== today) return;
+    const ci = timeToMin(a.checkInTime);
+    if (ci != null && ci - s.leadMin <= nowMin && nowMin < ci) fire('a:' + a.id + ':' + today + ':ci', 'まもなくチェックイン：' + (a.name || '宿泊施設') + '（' + fmtMin(ci) + '）');
+    const last = timeToMin(a.lastCheckInTime);
+    if (last != null && last - s.leadMin <= nowMin && nowMin < last) fire('a:' + a.id + ':' + today + ':last', 'まもなく最終チェックイン：' + (a.name || '宿泊施設') + '（' + fmtMin(last) + '）');
+  });
+  storeNotifiedKeys(keys);
+}
+function nextBannerHtml(t) {
+  if (state.day !== todayStr()) return '';
+  const now = new Date();
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const items = computeDay(t.id, state.day);
+  const nx = items.find(i => i._end > nowMin);
+  if (!nx) return '';
+  const label = nx.kind === 'move' ? ('🚃 ' + (nx.transport || '電車') + 'で移動' + (nx.title ? '（' + esc(nx.title) + '）' : '')) : esc(nx.title || '予定');
+  return '<div class="next-banner">次の予定：' + label + '<br><span class="nb-time">' + fmtMin(nx._start) + '〜' + fmtMin(nx._end) + '</span></div>';
+}
+
+/* ---------- 遅延時の再計算・調整提案（v2.1） ---------- */
+let delayProposal = null;
+function openDelayModal() {
+  if (!guardEdit(getTrip(state.tripId))) return;
+  delayProposal = null;
+  openModal('<h3>⏰ 遅延を反映（' + fmtDate(state.day) + '）</h3>' +
+    '<div class="progress-note">現在時刻以降の予定を、遅れ分だけ後ろ倒しする提案を作成します。開始時刻が固定された予定は動かしません。予定を自動で確定変更はせず、内容を確認してから適用します。</div>' +
+    '<label class="f">遅れ（分）</label><input type="number" id="dl-min" min="1" value="15">' +
+    '<div id="dl-result"></div>' +
+    '<div class="actions"><button class="btn gray" onclick="closeModal()">キャンセル</button><button class="btn" onclick="calcDelayProposal()">提案を計算</button></div>');
+}
+/* チェーンを再シミュレーションする。固定（startMin）は動かさず、未開始の先頭だけ遅れ分を加える */
+function simulateShift(items, nowMin, delayMin, shortenMap) {
+  let cursor = null, shifted = false;
+  const warnings = [];
+  const out = items.map(it => {
+    if (it.startMin != null && cursor != null && cursor > it.startMin) {
+      const wl = it.kind === 'move' ? ((it.transport || '電車') + 'で移動') : (it.title || '予定');
+      warnings.push('⚠ ' + wl + ' の開始（' + fmtMin(it.startMin) + '）に間に合わない可能性があります');
+    }
+    let start;
+    if (it.startMin != null) start = it.startMin;
+    else if (it._start < nowMin) start = it._start;
+    else if (!shifted) { start = it._start + delayMin; shifted = true; }
+    else start = cursor;
+    let dur;
+    if (it.kind === 'move') dur = Number(it.travelMin) || 0;
+    else dur = (shortenMap && shortenMap[it.id] != null) ? shortenMap[it.id] : (Number(it.stayMin) || 0);
+    const end = start + dur;
+    cursor = end;
+    return Object.assign({}, it, { _nstart: start, _nend: end });
+  });
+  return { items: out, warnings };
+}
+function calcDelayProposal() {
+  const box = document.getElementById('dl-result');
+  const delayMin = num('dl-min');
+  if (!delayMin || delayMin <= 0) { if (box) box.innerHTML = '<div class="progress-note">遅れ（分）を1以上で入力してください。</div>'; delayProposal = null; return; }
+  const now = new Date();
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const items = computeDay(state.tripId, state.day);
+  const upcoming = items.filter(i => i._start >= nowMin);
+  if (!upcoming.length) { if (box) box.innerHTML = '<div class="progress-note">これから先の予定はありません。</div>'; delayProposal = null; return; }
+  const anchorItem = upcoming.find(i => i.startMin == null) || null;
+  const base = simulateShift(items, nowMin, delayMin, null);
+  const origLastEnd = items.length ? items[items.length - 1]._end : 0;
+  const newLastEnd = base.items.length ? base.items[base.items.length - 1]._nend : 0;
+  const overflow = newLastEnd - origLastEnd;
+  /* 短縮案：はみ出し分を、未開始の滞在を最大で半分（下限15分）まで短縮して回収する */
+  const shortenMap = {};
+  const shortenings = [];
+  if (overflow > 0) {
+    let need = overflow;
+    for (const it of base.items) {
+      if (need <= 0) break;
+      if (it.kind !== 'stay' || it._start < nowMin) continue;
+      const cur = Number(it.stayMin) || 0;
+      const minStay = Math.max(15, Math.floor(cur / 2));
+      const can = cur - minStay;
+      if (can <= 0) continue;
+      const cut = Math.min(can, need);
+      shortenMap[it.id] = cur - cut;
+      shortenings.push({ id: it.id, title: it.title || '予定', from: cur, to: cur - cut });
+      need -= cut;
+    }
+  }
+  const withShorten = shortenings.length ? simulateShift(items, nowMin, delayMin, shortenMap) : base;
+  delayProposal = {
+    delayMin,
+    anchorItemId: anchorItem ? anchorItem.id : null,
+    anchorStart: anchorItem ? anchorItem._start + delayMin : null,
+    shortenings, base, withShorten
+  };
+  renderDelayProposal();
+}
+function renderDelayProposal() {
+  const box = document.getElementById('dl-result');
+  if (!box || !delayProposal) return;
+  const p = delayProposal;
+  const shortenEl = document.getElementById('dl-shorten');
+  const useShorten = !!(shortenEl && shortenEl.checked);
+  const sim = useShorten ? p.withShorten : p.base;
+  const orig = computeDay(state.tripId, state.day);
+  let h = '<h3 style="font-size:15px;margin:14px 0 4px">提案（' + p.delayMin + '分の遅れを反映）</h3>';
+  const rows = [];
+  sim.items.forEach((it, idx) => {
+    if (!orig[idx]) return;
+    const label = it.kind === 'move' ? ('🚃 ' + (it.transport || '電車') + 'で移動') : (it.title || '予定');
+    if (it._nstart !== orig[idx]._start) rows.push('・' + esc(label) + '：' + fmtMin(orig[idx]._start) + ' → ' + fmtMin(it._nstart));
+  });
+  if (useShorten) p.shortenings.forEach(s => rows.push('・' + esc(s.title) + ' の滞在：' + s.from + '分 → ' + s.to + '分'));
+  if (rows.length) h += '<div style="font-size:14px;line-height:1.8">' + rows.join('<br>') + '</div>';
+  else h += '<div class="progress-note">時刻の変更はありません（この先は固定された予定のみです）。</div>';
+  sim.warnings.forEach(w => { h += '<div class="warn-note">' + esc(w) + '</div>'; });
+  if (p.shortenings.length) {
+    h += '<label class="checkline"><input type="checkbox" id="dl-shorten" onchange="renderDelayProposal()"' + (useShorten ? ' checked' : '') + '> 滞在時間の短縮案も適用する（はみ出し分を回収します）</label>';
+  }
+  if (rows.length) h += '<button class="btn block" onclick="applyDelayProposal()">この内容で適用</button>';
+  box.innerHTML = h;
+}
+function applyDelayProposal() {
+  if (!delayProposal) return;
+  if (!guardEdit(getTrip(state.tripId))) return;
+  const shortenEl = document.getElementById('dl-shorten');
+  const useShorten = !!(shortenEl && shortenEl.checked);
+  if (delayProposal.anchorItemId && delayProposal.anchorStart != null) {
+    const it = DB.items.find(i => i.id === delayProposal.anchorItemId);
+    if (it) it.startMin = delayProposal.anchorStart;
+  }
+  if (useShorten) {
+    delayProposal.shortenings.forEach(s => {
+      const it = DB.items.find(i => i.id === s.id);
+      if (it) it.stayMin = s.to;
+    });
+  }
+  const t = getTrip(state.tripId); if (t) t.updatedAt = Date.now();
+  delayProposal = null;
+  save(); closeModal(); renderTripDetail();
+  alert('遅延を反映しました');
+}
+
+/* ---------- Aviationstack（航空便情報・v2.1） ---------- */
+const AVIATION_KEY_LS = 'tabilog_aviation_key';
+let editingFlightInfo = '';
+function aviationKey() { try { return localStorage.getItem(AVIATION_KEY_LS) || ''; } catch (e) { return ''; } }
+function hasAviationKey() { return !!aviationKey(); }
+function saveAviationKey() { try { localStorage.setItem(AVIATION_KEY_LS, val('av-key')); } catch (e) { /* ignore */ } renderSettings(); }
+function clearAviationKey() { if (!confirm('Aviationstack APIキーを削除しますか？')) return; try { localStorage.removeItem(AVIATION_KEY_LS); } catch (e) { /* ignore */ } renderSettings(); }
+function toggleFlightFields() {
+  const sel = document.getElementById('f-transport');
+  const wrap = document.getElementById('f-flight-wrap');
+  if (!sel || !wrap) return;
+  wrap.style.display = sel.value === '飛行機' ? '' : 'none';
+}
+function fmtFlightTime(iso) { return iso ? String(iso).slice(5, 10).replace('-', '/') + ' ' + String(iso).slice(11, 16) : ''; }
+function fmtFlightInfo(f) {
+  const statusMap = { scheduled: '運航予定', active: '運航中', landed: '到着済み', cancelled: '欠航', incident: 'インシデント', diverted: '目的地変更' };
+  const dep = f.departure || {}, arr = f.arrival || {};
+  let s = ((f.airline && f.airline.name) || '') + ' ' + ((f.flight && (f.flight.iata || f.flight.number)) || '');
+  s = s.trim();
+  s += '：' + (dep.airport || dep.iata || '') + (dep.scheduled ? ' ' + fmtFlightTime(dep.scheduled) + '発' : '') +
+    ' → ' + (arr.airport || arr.iata || '') + (arr.scheduled ? ' ' + fmtFlightTime(arr.scheduled) + '着' : '');
+  s += '（ステータス：' + (statusMap[f.flight_status] || f.flight_status || '不明') + '）';
+  return s;
+}
+async function fetchFlightInfo() {
+  const no = val('f-flightno');
+  const box = document.getElementById('f-flightinfo');
+  if (!no) { alert('便名を入力してください'); return; }
+  const key = aviationKey();
+  if (!key) { alert('設定タブで Aviationstack APIキーを設定してください'); return; }
+  if (box) box.textContent = '取得中…';
+  try {
+    const res = await fetch('https://api.aviationstack.com/v1/flights?access_key=' + encodeURIComponent(key) + '&flight_iata=' + encodeURIComponent(no.replace(/\s+/g, '').toUpperCase()));
+    const data = await res.json();
+    if (data && data.error) throw new Error('api error');
+    const f = data && data.data && data.data[0];
+    if (!f) { if (box) box.textContent = '該当する運航情報が見つかりませんでした'; return; }
+    editingFlightInfo = fmtFlightInfo(f);
+    if (box) box.textContent = editingFlightInfo;
+  } catch (e) {
+    if (box) box.textContent = '運航情報を取得できませんでした（キーが正しいか確認してください。通信制限・CORSの可能性もあります）';
+  }
+}
+
+/* ---------- 見つける：おすすめチップ（v2.1） ---------- */
+function discoverTargetTrip() {
+  const today = todayStr();
+  const upcoming = DB.trips.filter(t => t.end && t.end >= today && t.destination).sort((a, b) => (a.start < b.start ? -1 : 1));
+  if (upcoming.length) return upcoming[0];
+  const withDest = DB.trips.filter(t => t.destination);
+  return withDest.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0] || null;
+}
+function discoverChip(el) {
+  const q = el.getAttribute('data-q') || '';
+  const input = document.getElementById('d-q');
+  if (input) input.value = q;
+  discoverPlacesSearch();
+}
+
+/* ---------- Google ログイン（フロント・v2.1） ---------- */
+let appConfig = { googleEnabled: false };
+function loadAppConfig() {
+  apiFetch('/api/config').then(r => (r.ok ? r.json() : null)).then(c => {
+    if (c) appConfig = c;
+    if (state.tab === 'settings' && !state.tripId) renderSettings();
+  }).catch(() => { /* ignore */ });
+}
+function handleGoogleTokenFromHash() {
+  const m = /#token=([^&]+)/.exec(location.hash || '');
+  if (!m) return false;
+  const tok = decodeURIComponent(m[1]);
+  try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { location.hash = ''; }
+  setAuth(tok, null);
+  apiFetch('/api/auth/me').then(r => (r.ok ? r.json() : Promise.reject(new Error('me')))).then(async body => {
+    setAuth(tok, body.user);
+    await syncFromServer().catch(() => { /* ignore */ });
+    render();
+  }).catch(() => { clearAuth(); render(); });
+  return true;
+}
+
+/* 起動時：Google ログインの #token= を処理し、ログイン済みなら静かに同期（失敗してもローカルモードで通常動作） */
+loadAppConfig();
+if (!handleGoogleTokenFromHash() && authToken) {
   syncFromServer().then(() => { render(); }).catch(() => {});
 }
+checkNotifications();
+setInterval(checkNotifications, 60000);
