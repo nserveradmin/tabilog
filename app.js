@@ -1,5 +1,5 @@
 'use strict';
-/* TabiLog v2.6 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.7 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps API連携 / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
@@ -1406,7 +1406,7 @@ function renderSettings() {
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.6<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル）／費用・予算／割り勘・精算／持ち物（テンプレート付き）／宿泊施設／天気（Open-Meteo）／計画表の印刷／Googleマップ連携／Google Maps API連携（キー設定時）／アカウント・共有（メール招待・招待リンク、オーナー/管理者/編集者/閲覧者）／旅行の複製／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／航空便情報（キー設定時）</div></div>';
+    '<div class="trip-meta">TabiLog v2.7<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル）／費用・予算／割り勘・精算／持ち物（テンプレート付き）／宿泊施設／天気（Open-Meteo）／計画表の印刷／Googleマップ連携／Google Maps API連携（キー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／航空便情報（キー設定時）</div></div>';
 }
 async function reloadFromServer() {
   try {
@@ -1625,7 +1625,9 @@ function inviteLinksHtml(t) {
     '<div class="trip-meta">リンクを知っている人が、ログイン後にそのまま参加できます。</div>' +
     '<label class="f">役割</label><select id="invl-role"><option value="viewer">閲覧者</option><option value="editor">編集者</option></select>' +
     '<div class="ferr" id="err-invl"></div>' +
-    '<button class="btn ghost-accent block" id="invl-btn" onclick="createInviteLink(\'' + t.id + '\')">リンクを発行</button>';
+    '<button class="btn ghost-accent block" id="invl-btn" onclick="createInviteLink(\'' + t.id + '\')">リンクを発行</button>' +
+    '<button class="btn line block" id="invl-line-btn" onclick="createInviteLinkAndShareLine(\'' + t.id + '\')">LINEで送る</button>' +
+    '<div class="progress-note">「LINEで送る」は、上の役割でリンクを発行してそのまま LINE の共有画面を開きます。</div>';
   if (!links) {
     h += '<div class="progress-note">発行済みリンクを読み込み中…</div>';
   } else if (!links.length) {
@@ -1635,6 +1637,7 @@ function inviteLinksHtml(t) {
       const url = l.url || inviteLinkUrl(l.token);
       return '<div class="invite-link-row"><div class="il-main"><span class="tag">' + roleLabel(l.role) + '</span>' +
         '<input type="text" readonly value="' + esc(url) + '" onclick="this.select()" aria-label="招待リンクのURL"></div>' +
+        '<button class="btn line small" onclick="shareInviteLinkViaLine(\'' + t.id + '\',\'' + esc(url) + '\')">LINEで送る</button>' +
         '<button class="btn ghost small" onclick="copyInviteLink(this,\'' + esc(url) + '\')">コピー</button>' +
         '<button class="btn danger-text small" onclick="askRevokeInviteLink(\'' + t.id + '\',\'' + l.token + '\')">失効</button></div>';
     }).join('');
@@ -1679,6 +1682,54 @@ function copyInviteLink(btn, url) {
     navigator.clipboard.writeText(url).then(done).catch(() => { window.prompt('このURLをコピーしてください', url); });
   } else {
     window.prompt('このURLをコピーしてください', url);
+  }
+}
+/* LINE 共有：公式の lineit/share 形式（url=招待URL、text=共有文）で新しいタブを開く */
+function lineShareUrl(t, url) {
+  const text = '『' + (t.name || '無題の旅行') + '』の旅行計画に招待します';
+  return 'https://social-plugins.line.me/lineit/share?url=' + encodeURIComponent(url) + '&text=' + encodeURIComponent(text);
+}
+function shareInviteLinkViaLine(localId, url) {
+  const t = getTrip(localId); if (!t) return;
+  window.open(lineShareUrl(t, url), '_blank', 'noopener');
+}
+/* リンク未発行でもワンアクションで送れる導線：発行してそのまま LINE 共有を開く。
+   ポップアップブロック対策として、クリック直後に空タブを先に開いておく */
+async function createInviteLinkAndShareLine(localId) {
+  const t = getTrip(localId); if (!t) return;
+  const role = val('invl-role') || 'viewer';
+  setErr('err-invl', '');
+  const btn = document.getElementById('invl-line-btn');
+  const createBtn = document.getElementById('invl-btn');
+  if (btn) btn.disabled = true;
+  if (createBtn) createBtn.disabled = true;
+  const win = window.open('', '_blank');
+  try {
+    const res = await apiFetch('/api/trips/' + encodeURIComponent(t.id) + '/invite-links', { method: 'POST', body: JSON.stringify({ role }) });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (win) win.close();
+      setErr('err-invl', body.error || 'リンクを発行できませんでした');
+      if (btn) btn.disabled = false;
+      if (createBtn) createBtn.disabled = false;
+      return;
+    }
+    if (!inviteLinksCache[t.id]) inviteLinksCache[t.id] = [];
+    inviteLinksCache[t.id].unshift(body);
+    refreshShareBox(t);
+    const url = body.url || inviteLinkUrl(body.token);
+    if (win) {
+      win.location.href = lineShareUrl(t, url);
+      showToast('招待リンクを発行しました');
+    } else {
+      /* 空タブがブロックされた場合は発行だけ完了し、一覧のボタンへ誘導する */
+      showToast('招待リンクを発行しました。一覧の「LINEで送る」から送ってください');
+    }
+  } catch (e) {
+    if (win) win.close();
+    setErr('err-invl', 'サーバーに接続できませんでした。通信環境を確認してください');
+    if (btn) btn.disabled = false;
+    if (createBtn) createBtn.disabled = false;
   }
 }
 function askRevokeInviteLink(localId, token) {

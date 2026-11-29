@@ -105,6 +105,7 @@ details.adv-card summary::-webkit-details-marker{display:none}
 .btn{display:inline-block;border:none;background:var(--accent);color:#fff;border-radius:999px;padding:12px 22px;font-size:14px;font-weight:700;cursor:pointer;text-align:center;line-height:1.3;box-shadow:0 4px 12px rgba(21,163,184,.28)}
 .btn.ghost{background:var(--surface);color:var(--text);box-shadow:var(--shadow-sm)}
 .btn.ghost-accent{background:var(--surface);color:var(--accent-dark);box-shadow:var(--shadow-sm)}
+.btn.line{background:#06C755;color:#fff;box-shadow:0 4px 12px rgba(6,199,85,.28)}
 .btn.danger-text{background:transparent;border:none;color:var(--danger);box-shadow:none}
 .btn.small{padding:8px 15px;font-size:13px;border-radius:999px}
 .btn.block{display:block;width:100%;margin-top:12px}

@@ -4,7 +4,7 @@
 
 仕様書は [docs/spec.md](docs/spec.md)（企画概要・要件定義・UI/UX設計・追加要件・DB設計・技術選定）。
 
-## 現在の実装（v2.6）
+## 現在の実装（v2.7）
 
 フロントエンドはフレームワークなしの HTML/CSS/JavaScript（SPA）。Go + SQLite の単一バイナリサーバー（`server/`）がアカウント・保存・共有を担う。v2.1 で通知・遅延時の調整提案・Googleログイン・航空便情報・運賃取得・おすすめチップを追加し、仕様書の機能はすべて実装済みとなった（外部キー/OAuth の発行・入力と再デプロイはユーザー作業として残る）。
 
@@ -27,6 +27,11 @@ v2.5 では画面構成を再編した（機能は不変、サーバー変更な
 - **ヘッダーのスリム化**：ワードマークのみにし、「次の旅行まで◯日」のメタ表示は廃止（日数はホームの「次の旅行」カードに一本化）
 - **設定**：Google Maps / Aviationstack の API キーは「高度な設定」の折りたたみ（既定は閉）の中へ移した
 - **旅行の作成モーダル簡素化**：新規作成時は「旅行名・日程・カバー」のみ表示し、目的地・予算・メモは編集時のみ表示する
+
+v2.7 では招待リンクの LINE 共有を追加した（サーバー変更なし。Funliday 調査からの採用で、本人の選択による）：
+
+- **LINEで送る**：共有モーダルの発行済み招待リンクごとに「LINEで送る」ボタンを追加。LINE 公式の共有URL（lineit/share）を使い、共有文には旅行名（『○○』の旅行計画に招待します）を含める
+- **未発行でもワンアクション**：役割を選んで「LINEで送る」を押すと、リンク発行→LINE 共有画面まで一気に進む（ポップアップブロック対策として空タブを先に開く方式。発行失敗時はタブを閉じてエラー表示）
 
 v2.6 ではスマホ表示の細部を仕上げた（機能・サーバー変更なし、外部AIのコードレビュー指摘への対応）：
 
@@ -136,4 +141,4 @@ JWT_SIGNING_KEY=<32文字以上のランダム文字列> DATABASE_PATH=/var/lib/
 1. **Google Maps APIキー**：Google Cloud でキーを発行し（Maps JavaScript API / Places API / Directions API / Geocoding API を有効化）、アプリの設定タブに貼る
 2. **Aviationstack APIキー**：Aviationstack でキーを発行し、アプリの設定タブに貼る（航空便情報の取得に必要）
 3. **Googleログイン用の OAuth クライアント**：Google Cloud で OAuth クライアント（Web）を作成し、リダイレクトURI に `https://nserver.taila9210d.ts.net/tabilog/auth/google/callback` を登録。サーバーの環境変数 `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` に設定する
-4. **再デプロイ**：v2.6 のバイナリとフロントを配置し直す（`sudo bash ~/tabilog-deploy/install.sh` を再実行。デプロイキットの中身を v2.6 に差し替えてから）
+4. **再デプロイ**：v2.7 のバイナリとフロントを配置し直す（`sudo bash ~/tabilog-deploy/install.sh` を再実行。デプロイキットの中身を v2.7 に差し替えてから）
