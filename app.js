@@ -1,5 +1,5 @@
 'use strict';
-/* TabiLog v2.8 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.9 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps API連携 / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
@@ -61,7 +61,8 @@ const ICON_PATHS = {
   link: '<path d="M10.5 13.5a4.2 4.2 0 0 0 6 .4l3-3a4.24 4.24 0 1 0-6-6l-1.5 1.5"/><path d="M13.5 10.5a4.2 4.2 0 0 0-6-.4l-3 3a4.24 4.24 0 1 0 6 6l1.5-1.5"/>',
   copy: '<rect x="9" y="9" width="11.5" height="11.5" rx="2"/><path d="M5.5 15H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v.5"/>',
   users: '<circle cx="9" cy="8.5" r="3.5"/><path d="M3.5 20c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5"/><path d="M16 5.4a3.5 3.5 0 0 1 0 6.2"/><path d="M17.8 15.4c1.6.8 2.5 2.3 2.8 4.6"/>',
-  dots: '<circle cx="12" cy="5" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="19" r="1.6" fill="currentColor" stroke="none"/>'
+  dots: '<circle cx="12" cy="5" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="19" r="1.6" fill="currentColor" stroke="none"/>',
+  check: '<path d="m4.5 12.5 5 5 10-11"/>'
 };
 function icon(name, size) {
   const s = size || 22;
@@ -247,7 +248,10 @@ function markSaved() {
 function buildTripPayload(t) {
   const data = {
     items: t.data.items || [], expenses: t.data.expenses || [],
-    packing: t.data.packing || [], accommodations: t.data.accommodations || []
+    packing: t.data.packing || [], accommodations: t.data.accommodations || [],
+    candidates: t.data.candidates || [], bookings: t.data.bookings || [],
+    dayInfo: (t.data.dayInfo && typeof t.data.dayInfo === 'object' && !Array.isArray(t.data.dayInfo)) ? t.data.dayInfo : {},
+    albumUrl: t.data.albumUrl || ''
   };
   /* cover は旅行オブジェクト直下のプロパティ。保存時は data 内に含めて既存フローに乗せる */
   if (t.cover && COVER_THEMES.some(x => x.id === t.cover)) data.cover = t.cover;
@@ -331,7 +335,11 @@ function normalizeTrip(st) {
       items: Array.isArray(d.items) ? d.items : [],
       expenses: Array.isArray(d.expenses) ? d.expenses : [],
       packing: Array.isArray(d.packing) ? d.packing : [],
-      accommodations: Array.isArray(d.accommodations) ? d.accommodations : []
+      accommodations: Array.isArray(d.accommodations) ? d.accommodations : [],
+      candidates: Array.isArray(d.candidates) ? d.candidates : [],
+      bookings: Array.isArray(d.bookings) ? d.bookings : [],
+      dayInfo: (d.dayInfo && typeof d.dayInfo === 'object' && !Array.isArray(d.dayInfo)) ? d.dayInfo : {},
+      albumUrl: typeof d.albumUrl === 'string' ? d.albumUrl : ''
     }
   };
 }
@@ -413,11 +421,33 @@ function payerCandidates(t) {
   t.data.items.forEach(i => push(i.payer));
   return names;
 }
+/* 追加者スタンプ（簡易の更新履歴）：items / expenses / candidates / bookings に付ける */
+function stampEntry(obj, isNew) {
+  if (!obj) return obj;
+  if (account) obj.byName = account.nickname || '';
+  const now = Date.now();
+  obj.stampAt = now;
+  obj.updatedAt = now;
+  obj.stampAct = isNew ? '追加' : '編集';
+  return obj;
+}
+/* 共有されている旅行か（同行者がいるか）。メンバー未取得時は memberCount（オーナー以外の人数）で代用 */
+function isSharedTrip(t) {
+  const ms = membersCache[t.id];
+  if (Array.isArray(ms)) return ms.length >= 2;
+  return (t.memberCount || 0) >= 1;
+}
+/* 日ごとの付随情報（代替案メモ・思い出メモ）。未設定の日は空オブジェクト */
+function dayInfoOf(t, date) {
+  const di = (t && t.data && t.data.dayInfo && date) ? t.data.dayInfo[date] : null;
+  return (di && typeof di === 'object' && !Array.isArray(di)) ? di : {};
+}
 /* 精算の計算。割り勘対象（split===true）のうち payer 未設定のものは含めず件数と金額だけ返す */
 function calcSettlement(t) {
+  const swOf = x => (Array.isArray(x.splitWith) ? x.splitWith.map(s => String(s || '').trim()).filter(Boolean) : []);
   const entries = [];
-  t.data.expenses.forEach(e => { if (e.split) entries.push({ payer: String(e.payer || '').trim(), amount: Number(e.amount) || 0 }); });
-  t.data.items.forEach(i => { if (i.split) entries.push({ payer: String(i.payer || '').trim(), amount: Number(i.cost) || 0 }); });
+  t.data.expenses.forEach(e => { if (e.split) entries.push({ label: e.title || e.category || '費用', payer: String(e.payer || '').trim(), amount: Number(e.amount) || 0, splitWith: swOf(e) }); });
+  t.data.items.forEach(i => { if (i.split) entries.push({ label: i.title || (i.kind === 'move' ? '移動' : '予定'), payer: String(i.payer || '').trim(), amount: Number(i.cost) || 0, splitWith: swOf(i) }); });
   const targets = entries.filter(e => e.amount > 0);
   const noPayer = targets.filter(e => !e.payer);
   const withPayer = targets.filter(e => e.payer);
@@ -425,17 +455,24 @@ function calcSettlement(t) {
   /* 参加者：payer として登場した名前＋メンバー（読み込み済みの場合） */
   const people = [];
   const pushP = n => { if (n && people.indexOf(n) < 0) people.push(n); };
-  withPayer.forEach(e => pushP(e.payer));
+  withPayer.forEach(e => { pushP(e.payer); e.splitWith.forEach(pushP); });
   (membersCache[t.id] || []).forEach(m => pushP(String(m.nickname || '').trim()));
-  const result = { total, noPayerCount: noPayer.length, noPayerAmount: noPayer.reduce((s, e) => s + e.amount, 0), people, perPerson: 0, transfers: [] };
+  const result = { total, noPayerCount: noPayer.length, noPayerAmount: noPayer.reduce((s, e) => s + e.amount, 0), people, perPerson: 0, transfers: [], restricted: [] };
   if (!total || people.length < 2) return result;
-  const paid = {};
-  people.forEach(p => { paid[p] = 0; });
-  withPayer.forEach(e => { paid[e.payer] += e.amount; });
-  const share = total / people.length;
-  result.perPerson = Math.round(share);
+  /* 各費用は、対象が選ばれていればその人たちだけで、なければ参加者全員で等分する。
+     支払った人は全額を立て替えとして計上する */
+  const paid = {}, owed = {};
+  people.forEach(p => { paid[p] = 0; owed[p] = 0; });
+  withPayer.forEach(e => {
+    paid[e.payer] += e.amount;
+    const targets = e.splitWith.length ? e.splitWith : people;
+    const share = e.amount / targets.length;
+    targets.forEach(p => { owed[p] += share; });
+    if (e.splitWith.length) result.restricted.push({ label: e.label, payer: e.payer, amount: e.amount, targets: e.splitWith.slice() });
+  });
+  result.perPerson = Math.round(total / people.length);
   /* net>0 は受け取る人、net<0 は払う人。円単位に丸め、端数は最大の債務で吸収する */
-  const balances = people.map(p => ({ name: p, net: Math.round(paid[p] - share) }));
+  const balances = people.map(p => ({ name: p, net: Math.round(paid[p] - owed[p]) }));
   const sumNet = balances.reduce((s, b) => s + b.net, 0);
   if (sumNet !== 0) {
     let target = balances[0];
@@ -469,6 +506,9 @@ function settlementHtml(t) {
     } else {
       h += '<div class="trip-meta">全員の負担がそろっているため、精算は不要です。</div>';
     }
+  }
+  if (s.restricted && s.restricted.length) {
+    h += s.restricted.map(r => '<div class="trip-meta">' + esc(r.label) + ' ' + yen(r.amount) + '（' + esc(r.payer) + '払い／対象：' + r.targets.map(x => esc(x)).join('・') + '）</div>').join('');
   }
   if (s.noPayerCount) {
     h += '<div class="progress-note" style="margin-bottom:0">支払った人が未設定の割り勘対象（' + s.noPayerCount + '件・' + yen(s.noPayerAmount) + '）は精算に含まれていません。</div>';
@@ -616,7 +656,7 @@ async function createSampleTrip(btn) {
     const body = await res.json().catch(() => ({}));
     if (!res.ok) { showToast(body.error || 'サンプルを作成できませんでした', true); if (btn) btn.disabled = false; return; }
     const nt = normalizeTrip(body);
-    ['items', 'expenses', 'packing', 'accommodations'].forEach(k => nt.data[k].forEach(x => { x.tripId = nt.id; }));
+    ['items', 'expenses', 'packing', 'accommodations', 'candidates', 'bookings'].forEach(k => nt.data[k].forEach(x => { x.tripId = nt.id; }));
     trips.push(nt);
     lastPushed[nt.id] = JSON.stringify(buildTripPayload(nt));
     openTrip(nt.id);
@@ -658,6 +698,8 @@ function renderPlan() {
     (editable ? '<button onclick="closePlanMenu();openTripEditor(\'' + t.id + '\')">旅行情報を編集</button>' : '') +
     '<button onclick="closePlanMenu();openShareModal(\'' + t.id + '\')">共有</button>' +
     '<button onclick="closePlanMenu();openPrintView(\'' + t.id + '\')">計画表（印刷用）を開く</button>' +
+    '<button onclick="closePlanMenu();openAlbumModal()">記録・アルバム</button>' +
+    '<button onclick="closePlanMenu();openHistoryModal()">更新履歴</button>' +
     (editable ? '<button onclick="closePlanMenu();openDuplicateModal(\'' + t.id + '\')">複製</button>' : '') +
     (isOwnerTrip ? '<button class="danger" onclick="closePlanMenu();askDeleteTrip(\'' + t.id + '\')">削除</button>' : '') +
     '</div></div></div>';
@@ -724,27 +766,33 @@ function renderPlanSchedule(t, editable) {
   if (!items.length) {
     h += '<div class="empty">この日の予定はまだありません。' + (editable ? '<br>下のボタンから予定を追加してください。' : '') + '</div>';
   }
+  const sharedTl = isSharedTrip(t);
   items.forEach(it => {
+    const stateCls = it.done ? ' is-done' : (it.skipped ? ' is-skipped' : '');
+    const attr = (sharedTl && it.byName) ? ' <span class="attr">' + esc(it.byName) + '</span>' : '';
+    const skipNote = it.skipped ? ' ／ スキップ' : '';
     const tools = editable ? '<div class="tl-tools">' +
+      '<button class="icon-btn done-check' + (it.done ? ' on' : '') + '" title="' + (it.done ? '完了を取り消す' : '完了にする') + '" onclick="event.stopPropagation();toggleItemDone(\'' + it.id + '\')">' + icon('check', 17) + '</button>' +
       '<button class="icon-btn" title="上へ移動" onclick="event.stopPropagation();moveItemPos(\'' + it.id + '\',-1)">' + icon('chevU', 18) + '</button>' +
       '<button class="icon-btn" title="下へ移動" onclick="event.stopPropagation();moveItemPos(\'' + it.id + '\',1)">' + icon('chevD', 18) + '</button></div>' : '';
     if (it.kind === 'move') {
       h += '<div class="tl-item"><div class="tl-time"><div class="arr">' + fmtMin(it._start) + '</div><div>' + fmtMin(it._end) + '</div></div>' +
         '<div class="tl-rail move"><i></i></div>' +
-        '<div class="tl-body move" onclick="openItemEditor(\'' + it.id + '\')"><div class="tl-title">移動 ・ ' + esc(it.transport || '電車') +
+        '<div class="tl-body move' + stateCls + '" onclick="openItemEditor(\'' + it.id + '\')"><div class="tl-title">移動 ・ ' + esc(it.transport || '電車') +
         (it.startMin != null ? '<span class="tag">固定</span>' : '') + (it.durAuto ? '<span class="tag">自動取得</span>' : '') + '</div>' +
-        '<div class="tl-sub">' + (it.title ? esc(it.title) + ' ／ ' : '') + '所要 ' + (it.travelMin || 0) + '分' + (it.distanceKm ? ' ／ 約' + it.distanceKm + 'km' : '') + (it.cost ? ' ／ ' + yen(it.cost) : '') + (it.cost && it.payer ? '（' + esc(it.payer) + '払い）' : '') + (it.flightNo ? ' ／ ' + esc(it.flightNo) : '') + '</div>' +
+        '<div class="tl-sub">' + (it.title ? esc(it.title) + ' ／ ' : '') + '所要 ' + (it.travelMin || 0) + '分' + (it.distanceKm ? ' ／ 約' + it.distanceKm + 'km' : '') + (it.cost ? ' ／ ' + yen(it.cost) : '') + (it.cost && it.payer ? '（' + esc(it.payer) + '払い）' : '') + (it.flightNo ? ' ／ ' + esc(it.flightNo) : '') + skipNote + attr + '</div>' +
         (it.memo || it.flightInfo ? '<div class="tl-memo">' + esc(it.flightInfo || it.memo) + '</div>' : '') + tools + '</div></div>';
     } else {
       h += '<div class="tl-item"><div class="tl-time"><div class="arr">' + fmtMin(it._start) + '</div><div>' + fmtMin(it._end) + '</div></div>' +
         '<div class="tl-rail"><i></i></div>' +
-        '<div class="tl-body" onclick="openItemEditor(\'' + it.id + '\')"><div class="tl-title"><span class="genre-ico">' + icon(genreIcon(it), 16) + '</span>' + esc(it.title || '予定') + (it.startMin != null ? '<span class="tag">固定</span>' : '') + '</div>' +
-        '<div class="tl-sub">' + genreOf(it) + ' ／ 滞在 ' + (it.stayMin || 0) + '分' + (it.cost ? ' ／ ' + yen(it.cost) : '') + (it.cost && it.payer ? '（' + esc(it.payer) + '払い）' : '') + '</div>' +
+        '<div class="tl-body' + stateCls + '" onclick="openItemEditor(\'' + it.id + '\')"><div class="tl-title"><span class="genre-ico">' + icon(genreIcon(it), 16) + '</span>' + esc(it.title || '予定') + (it.startMin != null ? '<span class="tag">固定</span>' : '') + '</div>' +
+        '<div class="tl-sub">' + genreOf(it) + ' ／ 滞在 ' + (it.stayMin || 0) + '分' + (it.cost ? ' ／ ' + yen(it.cost) : '') + (it.cost && it.payer ? '（' + esc(it.payer) + '払い）' : '') + skipNote + attr + '</div>' +
         (it.memo ? '<div class="tl-memo">' + esc(it.memo) + '</div>' : '') + tools + '</div></div>';
     }
   });
   h += '</div></div>';
   if (editable) h += '<div class="seg-btns tl-add-btns"><button class="btn" onclick="openItemEditor(null,\'stay\')">予定を追加</button><button class="btn ghost" onclick="openItemEditor(null,\'move\')">移動を追加</button></div>';
+  h += altPlanHtml(t, editable);
   return h;
 }
 
@@ -773,7 +821,7 @@ function renderPlanCosts(t, editable) {
       curDate = e.date || '';
       h += '<div class="exp-date">' + (curDate ? fmtDate(curDate) : '日付なし') + '</div>';
     }
-    h += '<div class="pack-item"><div class="nm"' + (editable ? ' onclick="openExpenseEditor(\'' + e.id + '\')" style="cursor:pointer"' : '') + '>' + esc(e.title || e.category) + ' <span class="memo">' + esc(e.category) + (e.payer ? ' ・ ' + esc(e.payer) + '払い' : '') + (e.split ? ' ・ 割り勘' : '') + '</span></div><span class="cost">' + yen(e.amount) + '</span>' + (editable ? '<button class="icon-btn" aria-label="削除" onclick="askDeleteExpense(\'' + e.id + '\')">' + icon('x', 18) + '</button>' : '') + '</div>';
+    h += '<div class="pack-item"><div class="nm"' + (editable ? ' onclick="openExpenseEditor(\'' + e.id + '\')" style="cursor:pointer"' : '') + '>' + esc(e.title || e.category) + ' <span class="memo">' + esc(e.category) + (e.payer ? ' ・ ' + esc(e.payer) + '払い' : '') + (e.split ? ' ・ 割り勘' : '') + (e.split && Array.isArray(e.splitWith) && e.splitWith.length ? '（対象：' + e.splitWith.map(x => esc(x)).join('・') + '）' : '') + (isSharedTrip(t) && e.byName ? ' ・ ' + esc(e.byName) : '') + '</span></div><span class="cost">' + yen(e.amount) + '</span>' + (editable ? '<button class="icon-btn" aria-label="削除" onclick="askDeleteExpense(\'' + e.id + '\')">' + icon('x', 18) + '</button>' : '') + '</div>';
   });
   if (editable) h += '<button class="textlink" onclick="openExpenseEditor()">費用を追加</button>';
 
@@ -789,6 +837,7 @@ function renderPlanCosts(t, editable) {
       (editable ? '<div class="seg-btns"><button class="btn ghost small" onclick="openAccomEditor(\'' + a.id + '\')">編集</button><button class="btn danger-text small" onclick="askDeleteAccom(\'' + a.id + '\')">削除</button></div>' : '') + '</div>';
   });
   h += (editable ? '<button class="btn ghost block" onclick="openAccomEditor(null)">宿泊施設を追加</button>' : '') + '</div>';
+  h += bookingsHtml(t, editable);
   return h;
 }
 
@@ -828,13 +877,14 @@ function renderPlanDiscover(t) {
         ['観光スポット', 'グルメ', 'ホテル'].map(k => { const q = t.destination + ' ' + k; return '<button class="chip" data-q="' + esc(q) + '" onclick="discoverChip(this)">' + esc(q) + '</button>'; }).join('') + '</div>';
     }
     h += '<div id="d-results"></div>';
+    h += candidatesHtml(t);
     return h;
   }
   return '<div class="note-box">この画面でのスポット検索は、設定の「高度な設定」で Google Maps APIキー を設定すると使えます。キーがない場合は Googleマップで検索できます。</div>' +
     '<div class="card"><label class="f" style="margin-top:0">エリア・キーワード</label>' +
     '<input type="text" id="d-q" placeholder="例：京都 観光スポット">' +
     '<div class="ferr" id="err-dq"></div>' +
-    '<button class="btn block" onclick="discoverSearch()">Googleマップで探す</button></div>';
+    '<button class="btn block" onclick="discoverSearch()">Googleマップで探す</button></div>' + candidatesHtml(t);
 }
 function setDay(d) { state.day = d; state.showMap = false; renderPlan(); }
 function moveItemPos(id, dir) {
@@ -854,7 +904,7 @@ function nextBannerHtml(t) {
   const now = new Date();
   const nowMin = now.getHours() * 60 + now.getMinutes();
   const items = computeDay(t, state.day);
-  const nx = items.find(i => i._end > nowMin);
+  const nx = items.find(i => i._end > nowMin && !i.done && !i.skipped);
   if (!nx) return '';
   const label = nx.kind === 'move' ? ('移動 ・ ' + (nx.transport || '電車') + (nx.title ? '（' + esc(nx.title) + '）' : '')) : esc(nx.title || '予定');
   return '<div class="next-banner"><div class="nb-label">次の予定</div>' + label + '　<span class="nb-time">' + fmtMin(nx._start) + '〜' + fmtMin(nx._end) + '</span></div>';
@@ -983,11 +1033,17 @@ async function doDuplicate(id) {
     newEnd = addDays(t.end, shift);
   }
   const shiftDate = d => (d && shift) ? addDays(d, shift) : d;
+  const dupDayInfo = {};
+  Object.keys(t.data.dayInfo || {}).forEach(d => { dupDayInfo[shiftDate(d) || d] = Object.assign({}, t.data.dayInfo[d]); });
   const data = {
     items: t.data.items.map(i => Object.assign({}, i, { id: uid(), tripId: '', date: shiftDate(i.date) })),
     expenses: t.data.expenses.map(e => Object.assign({}, e, { id: uid(), tripId: '', date: shiftDate(e.date) })),
     packing: t.data.packing.map(p => Object.assign({}, p, { id: uid(), tripId: '', checked: false })),
-    accommodations: t.data.accommodations.map(a => Object.assign({}, a, { id: uid(), tripId: '', checkInDate: shiftDate(a.checkInDate), checkOutDate: shiftDate(a.checkOutDate) }))
+    accommodations: t.data.accommodations.map(a => Object.assign({}, a, { id: uid(), tripId: '', checkInDate: shiftDate(a.checkInDate), checkOutDate: shiftDate(a.checkOutDate) })),
+    candidates: (t.data.candidates || []).map(c => Object.assign({}, c, { id: uid(), tripId: '' })),
+    bookings: (t.data.bookings || []).map(b => Object.assign({}, b, { id: uid(), tripId: '', date: shiftDate(b.date) })),
+    dayInfo: dupDayInfo,
+    albumUrl: t.data.albumUrl || ''
   };
   if (t.cover && COVER_THEMES.some(x => x.id === t.cover)) data.cover = t.cover;
   const payload = { name, destination: t.destination || '', start: newStart || '', end: newEnd || '', budget: t.budget || 0, memo: t.memo || '', data };
@@ -999,7 +1055,7 @@ async function doDuplicate(id) {
     if (!res.ok) { setFormErr('err-dup', body.error || '複製できませんでした'); if (btn) btn.disabled = false; return; }
     const nt = normalizeTrip(body);
     /* コピーした各要素の tripId を新しい旅行にそろえる */
-    ['items', 'expenses', 'packing', 'accommodations'].forEach(k => nt.data[k].forEach(x => { x.tripId = nt.id; }));
+    ['items', 'expenses', 'packing', 'accommodations', 'candidates', 'bookings'].forEach(k => nt.data[k].forEach(x => { x.tripId = nt.id; }));
     trips.push(nt);
     lastPushed[nt.id] = JSON.stringify(buildTripPayload(nt));
     save();
@@ -1031,6 +1087,7 @@ function openItemEditor(id, kind) {
       '<div class="ferr" id="err-title"></div>' +
       '<div class="row2"><div><label class="f">開始時刻 <span class="hint">空欄で自動計算</span></label><input type="time" id="f-start" value="' + (it && it.startMin != null ? minToTime(it.startMin) : dv('f-start', '')) + '"></div>' +
       '<div><label class="f">滞在時間（分）</label><input type="number" id="f-dur" min="0" inputmode="numeric" value="' + dv('f-dur', it ? (it.stayMin || 0) : 60) + '"></div></div>' +
+      durPresetsHtml() +
       '<div class="progress-note">開始時刻を入れると、その時刻で固定されます（後続は自動で再計算）。</div>' +
       (it ? '<button class="textlink" onclick="window.open(mapsSearchUrl(document.getElementById(\'f-title\').value || \'\'),\'_blank\')">Googleマップで開く</button>' : '');
   } else {
@@ -1039,6 +1096,7 @@ function openItemEditor(id, kind) {
       '<label class="f">区間メモ（任意）</label><input type="text" id="f-title" value="' + esc(dv('f-title', it ? it.title : '')) + '" placeholder="例：京都駅 → 清水道">' +
       '<div class="row2"><div><label class="f">出発時刻 <span class="hint">空欄で自動計算</span></label><input type="time" id="f-start" value="' + (it && it.startMin != null ? minToTime(it.startMin) : dv('f-start', '')) + '"></div>' +
       '<div><label class="f">所要時間（分）</label><input type="number" id="f-dur" min="0" inputmode="numeric" value="' + dv('f-dur', it ? (it.travelMin || 0) : 30) + '"></div></div>' +
+      durPresetsHtml() +
       (it && it.durAuto ? '<div class="progress-note">所要時間は自動取得した値です。変更すると手動設定として保護され、まとめて取得では上書きされません。</div>' : '') +
       (it && hasGmapsKey() ? '<button class="textlink" onclick="closeModal();fetchMoveDuration(\'' + it.id + '\')">所要時間を自動取得</button>' : '') +
       '<div id="f-flight-wrap" style="display:none">' +
@@ -1054,14 +1112,19 @@ function openItemEditor(id, kind) {
     '<label class="f">支払った人（任意）</label><input type="text" id="f-payer" list="payer-list" value="' + esc(dv('f-payer', it ? (it.payer || '') : '')) + '" placeholder="例：' + esc(account ? account.nickname : '名前') + '">' +
     '<datalist id="payer-list">' + payerCandidates(t).map(n => '<option value="' + esc(n) + '">').join('') + '</datalist>' +
     '<div class="field-note">同じ名前で入力すると自動で集計されます</div>' +
-    '<label class="checkline"><input type="checkbox" id="f-split"' + (it && it.split ? ' checked' : '') + '><span>この費用を割り勘する</span></label>' +
+    '<label class="checkline"><input type="checkbox" id="f-split" onchange="toggleSplitWithWrap()"' + (it && it.split ? ' checked' : '') + '><span>この費用を割り勘する</span></label>' +
+    splitWithUiHtml(t, it ? it.splitWith : []) +
     '<label class="f">メモ</label><textarea id="f-memo" placeholder="予約情報など">' + esc(dv('f-memo', it ? it.memo : '')) + '</textarea>' +
+    (it ? '<label class="checkline"><input type="checkbox" id="f-done"' + (it.done ? ' checked' : '') + ' onchange="if(this.checked){var s=document.getElementById(\'f-skip\');if(s)s.checked=false}"><span>完了にする</span></label>' +
+    '<label class="checkline"><input type="checkbox" id="f-skip"' + (it.skipped ? ' checked' : '') + ' onchange="if(this.checked){var d=document.getElementById(\'f-done\');if(d)d.checked=false}"><span>スキップする（行かない・行かなかった）</span></label>' : '') +
     '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" onclick="saveItem(\'' + (id || '') + '\',\'' + k + '\')">保存</button></div>' +
+    (it ? '<div class="seg-btns"><button class="btn ghost" onclick="duplicateItem(\'' + it.id + '\')">複製する</button><button class="btn ghost" onclick="openCopyItemModal(\'' + it.id + '\')">別の日にコピー</button></div>' : '') +
     (it ? '<button class="btn danger-text block" onclick="askDeleteItem(\'' + it.id + '\')">この項目を削除</button>' : ''),
     () => { if (!it) captureDraft(dkey, ['f-title', 'f-start', 'f-dur', 'f-cost', 'f-cat', 'f-memo', 'f-genre', 'f-payer']); });
   if (!it && !drafts[dkey]) { const s = document.getElementById('f-cat'); if (s && !draftVal(dkey, 'f-cat', '')) s.value = (k === 'move') ? '交通費' : '施設・観光費'; }
   markGenreChips();
   toggleFlightFields();
+  toggleSplitWithWrap();
 }
 function markGenreChips() {
   const cur = document.getElementById('f-genre');
@@ -1097,8 +1160,20 @@ function saveItem(id, kind) {
     const oldItem = id ? t.data.items.find(i => i.id === id) : null;
     if (!oldItem || (oldItem.travelMin || 0) !== data.travelMin) data.durAuto = false;
   }
-  if (id) Object.assign(t.data.items.find(i => i.id === id), data);
-  else t.data.items.push(Object.assign({ id: uid(), tripId: t.id, date: state.day }, data));
+  data.splitWith = readSplitWith();
+  if (id) {
+    const doneEl = document.getElementById('f-done');
+    const skipEl = document.getElementById('f-skip');
+    data.done = !!(doneEl && doneEl.checked);
+    data.skipped = !!(skipEl && skipEl.checked);
+    const target = t.data.items.find(i => i.id === id);
+    Object.assign(target, data);
+    stampEntry(target, false);
+  } else {
+    const ni = Object.assign({ id: uid(), tripId: t.id, date: state.day }, data);
+    stampEntry(ni, true);
+    t.data.items.push(ni);
+  }
   t.updatedAt = Date.now();
   clearDraft('item-new-' + kind);
   save(); closeModal(); renderPlan();
@@ -1138,9 +1213,11 @@ function openExpenseEditor(id) {
     '<label class="f">支払った人（任意）</label><input type="text" id="f-payer" list="payer-list" value="' + esc(dv('f-payer', e ? (e.payer || '') : '')) + '" placeholder="例：' + esc(account ? account.nickname : '名前') + '">' +
     '<datalist id="payer-list">' + payerCandidates(t).map(n => '<option value="' + esc(n) + '">').join('') + '</datalist>' +
     '<div class="field-note">同じ名前で入力すると自動で集計されます</div>' +
-    '<label class="checkline"><input type="checkbox" id="f-split"' + (e ? (e.split ? ' checked' : '') : ' checked') + '><span>この費用を割り勘する</span></label>' +
+    '<label class="checkline"><input type="checkbox" id="f-split" onchange="toggleSplitWithWrap()"' + (e ? (e.split ? ' checked' : '') : ' checked') + '><span>この費用を割り勘する</span></label>' +
+    splitWithUiHtml(t, e ? e.splitWith : []) +
     '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" onclick="saveExpense(\'' + (id || '') + '\')">保存</button></div>',
     () => { if (!e) captureDraft(dkey, ['f-title', 'f-amount', 'f-cat', 'f-payer', 'f-date']); });
+  toggleSplitWithWrap();
 }
 function saveExpense(id) {
   const t = getTrip(state.tripId); if (!t) return;
@@ -1153,9 +1230,16 @@ function saveExpense(id) {
   let expDate = val('f-date');
   if (!expDate && id) { const cur = t.data.expenses.find(x => x.id === id); expDate = (cur && cur.date) || ''; }
   if (!expDate) expDate = state.day || t.start || '';
-  const data = { title, amount: amtRaw ? parseInt(amtRaw, 10) : 0, category: val('f-cat') || 'その他', payer: val('f-payer'), split: !!(splitEl && splitEl.checked), date: expDate };
-  if (id) Object.assign(t.data.expenses.find(x => x.id === id), data);
-  else t.data.expenses.push(Object.assign({ id: uid(), tripId: t.id }, data));
+  const data = { title, amount: amtRaw ? parseInt(amtRaw, 10) : 0, category: val('f-cat') || 'その他', payer: val('f-payer'), split: !!(splitEl && splitEl.checked), splitWith: readSplitWith(), date: expDate };
+  if (id) {
+    const target = t.data.expenses.find(x => x.id === id);
+    Object.assign(target, data);
+    stampEntry(target, false);
+  } else {
+    const ne = Object.assign({ id: uid(), tripId: t.id }, data);
+    stampEntry(ne, true);
+    t.data.expenses.push(ne);
+  }
   t.updatedAt = Date.now();
   clearDraft('expense-new');
   save(); closeModal(); renderPlan();
@@ -1173,6 +1257,367 @@ function askDeleteExpense(id) {
       showToast('削除しました');
     }
   });
+}
+
+/* ---------- v2.9：割り勘の対象者選択（予定・費用エディタ共用） ---------- */
+function splitWithUiHtml(t, cur) {
+  const names = payerCandidates(t);
+  const sel = Array.isArray(cur) ? cur.filter(x => typeof x === 'string' && x) : [];
+  const mode = sel.length ? 'some' : 'all';
+  return '<div id="sw-wrap" style="display:none">' +
+    '<label class="f">割り勘の対象</label>' +
+    '<input type="hidden" id="f-splitmode" value="' + mode + '">' +
+    '<input type="hidden" id="f-splitwith" value="' + esc(JSON.stringify(sel)) + '">' +
+    '<div class="split-chips">' +
+    '<button type="button" class="chip' + (mode === 'all' ? ' active' : '') + '" id="sw-mode-all" onclick="setSplitMode(\'all\')">全員</button>' +
+    '<button type="button" class="chip' + (mode === 'some' ? ' active' : '') + '" id="sw-mode-some" onclick="setSplitMode(\'some\')">選ぶ</button></div>' +
+    '<div id="sw-chips" class="split-chips" style="margin-top:8px;display:' + (mode === 'some' ? '' : 'none') + '">' +
+    (names.length ? names.map(n => '<button type="button" class="chip sw-name' + (sel.indexOf(n) >= 0 ? ' active' : '') + '" data-name="' + esc(n) + '" onclick="toggleSplitName(this)">' + esc(n) + '</button>').join('') : '<span class="field-note">対象にできる人がまだいません（メンバー名や、支払った人に入れた名前が候補になります）</span>') +
+    '</div>' +
+    '<div class="field-note">「選ぶ」のときは、選んだ人だけで割り勘します（支払った人は全額を立て替えとして計上）</div></div>';
+}
+function markSplitMode() {
+  const modeEl = document.getElementById('f-splitmode');
+  if (!modeEl) return;
+  const mode = modeEl.value;
+  const a = document.getElementById('sw-mode-all'), s = document.getElementById('sw-mode-some'), c = document.getElementById('sw-chips');
+  if (a) a.classList.toggle('active', mode === 'all');
+  if (s) s.classList.toggle('active', mode === 'some');
+  if (c) c.style.display = mode === 'some' ? '' : 'none';
+}
+function setSplitMode(m) { const el = document.getElementById('f-splitmode'); if (el) el.value = m; markSplitMode(); }
+function toggleSplitName(btn) { btn.classList.toggle('active'); syncSplitWithHidden(); }
+function syncSplitWithHidden() {
+  const hid = document.getElementById('f-splitwith');
+  if (!hid) return;
+  const names = [];
+  document.querySelectorAll('.sw-name.active').forEach(b => names.push(b.getAttribute('data-name')));
+  hid.value = JSON.stringify(names);
+}
+function toggleSplitWithWrap() {
+  const cb = document.getElementById('f-split');
+  const wrap = document.getElementById('sw-wrap');
+  if (wrap) wrap.style.display = (cb && cb.checked) ? '' : 'none';
+  markSplitMode();
+}
+function readSplitWith() {
+  const modeEl = document.getElementById('f-splitmode');
+  const hid = document.getElementById('f-splitwith');
+  if (!modeEl || !hid || modeEl.value !== 'some') return [];
+  try { const v = JSON.parse(hid.value || '[]'); return Array.isArray(v) ? v.filter(x => typeof x === 'string' && x) : []; } catch (e) { return []; }
+}
+
+/* ---------- v2.9：滞在・所要時間のプリセット ---------- */
+function durPresetsHtml() {
+  return '<div class="preset-chips">' + [30, 60, 90, 120, 180].map(n => '<button type="button" class="chip preset" onclick="setDurPreset(' + n + ')">' + n + '分</button>').join('') + '</div>';
+}
+function setDurPreset(n) { const el = document.getElementById('f-dur'); if (el) el.value = n; }
+
+/* ---------- v2.9：予定の完了／複製・別日コピー ---------- */
+function toggleItemDone(id) {
+  const t = getTrip(state.tripId); if (!t) return;
+  if (!guardEdit(t)) return;
+  const it = t.data.items.find(i => i.id === id); if (!it) return;
+  it.done = !it.done;
+  if (it.done) it.skipped = false;
+  t.updatedAt = Date.now();
+  save(); renderPlan();
+}
+function duplicateItem(id) {
+  const t = getTrip(state.tripId); if (!t) return;
+  if (!guardEdit(t)) return;
+  const idx = t.data.items.findIndex(i => i.id === id); if (idx < 0) return;
+  const cp = Object.assign({}, t.data.items[idx], { id: uid(), tripId: t.id });
+  stampEntry(cp, true);
+  t.data.items.splice(idx + 1, 0, cp);
+  t.updatedAt = Date.now();
+  save(); closeModal(); renderPlan();
+  showToast('複製しました');
+}
+function openCopyItemModal(id) {
+  const t = getTrip(state.tripId); if (!t) return;
+  if (!guardEdit(t)) return;
+  const it = t.data.items.find(i => i.id === id); if (!it) return;
+  const days = tripDays(t).filter(d => d !== it.date);
+  const label = it.kind === 'move' ? ('移動（' + (it.transport || '電車') + '）') : (it.title || '予定');
+  openModal(modalHead('別の日にコピー') +
+    '<div class="trip-name" style="font-size:15px">' + esc(label) + '</div>' +
+    '<div class="trip-meta">' + fmtDate(it.date) + ' の項目を、別の日にコピーします。</div>' +
+    (days.length
+      ? '<label class="f">コピー先の日付</label><select id="cp-day">' + days.map(d => '<option value="' + d + '">' + fmtDate(d) + '</option>').join('') + '</select>' +
+        '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" onclick="doCopyItemToDay(\'' + it.id + '\')">コピーする</button></div>'
+      : '<div class="progress-note">コピー先になる別の日がありません。</div><div class="actions"><button class="btn" onclick="closeModal()">閉じる</button></div>'));
+}
+function doCopyItemToDay(id) {
+  const t = getTrip(state.tripId); if (!t) return;
+  const it = t.data.items.find(i => i.id === id); if (!it) return;
+  const day = val('cp-day'); if (!day) return;
+  const cp = Object.assign({}, it, { id: uid(), tripId: t.id, date: day });
+  stampEntry(cp, true);
+  t.data.items.push(cp);
+  t.updatedAt = Date.now();
+  save(); closeModal(); renderPlan();
+  showToast(fmtDate(day) + ' にコピーしました');
+}
+
+/* ---------- v2.9：代替案メモ（日程サブタブの折りたたみ） ---------- */
+function altPlanHtml(t, editable) {
+  if (!state.day) return '';
+  const alt = dayInfoOf(t, state.day).altPlan || '';
+  if (!editable && !alt) return '';
+  const inner = editable
+    ? '<label class="f" style="margin-top:0">代替案メモ（雨天時・混雑時など）</label>' +
+      '<textarea id="alt-text" placeholder="例：雨なら水族館に変更する、混んでいたら先にお土産を見る">' + esc(alt) + '</textarea>' +
+      '<button class="btn ghost small" onclick="saveAltPlan()">代替案を保存</button>'
+    : '<div class="trip-meta" style="margin-top:0">' + esc(alt) + '</div>';
+  return '<details class="day-extra"><summary>代替案メモ' + (alt ? '（入力あり）' : '') + '</summary><div class="day-extra-body">' + inner + '</div></details>';
+}
+function saveAltPlan() {
+  const t = getTrip(state.tripId); if (!t || !state.day) return;
+  if (!guardEdit(t)) return;
+  if (!t.data.dayInfo) t.data.dayInfo = {};
+  const cur = Object.assign({}, dayInfoOf(t, state.day));
+  cur.altPlan = val('alt-text');
+  if (!cur.altPlan && !cur.memory) delete t.data.dayInfo[state.day];
+  else t.data.dayInfo[state.day] = cur;
+  t.updatedAt = Date.now();
+  save(); renderPlan();
+  showToast('代替案メモを保存しました');
+}
+
+/* ---------- v2.9：候補リスト（見つける） ---------- */
+function candidatesHtml(t) {
+  const editable = canEditTrip(t);
+  const shared = isSharedTrip(t);
+  const list = t.data.candidates || [];
+  let h = '<h2 class="sec">候補リスト</h2>';
+  if (!list.length) h += '<div class="progress-note">行きたい・食べたい場所を、まずここに放り込めます。日程が決まったら「予定に追加」でタイムラインへ移せます。</div>';
+  list.forEach(c => {
+    h += '<div class="pack-item"><div class="nm">' + esc(c.title || '候補') + '<div class="memo">' + esc(genreOf(c)) + (c.memo ? ' ・ ' + esc(c.memo) : '') + (shared && c.byName ? ' ・ ' + esc(c.byName) : '') + '</div></div>' +
+      (editable ? '<button class="btn ghost small" onclick="openCandidateToItem(\'' + c.id + '\')">予定に追加</button><button class="icon-btn" aria-label="削除" onclick="askDeleteCandidate(\'' + c.id + '\')">' + icon('x', 18) + '</button>' : '') + '</div>';
+  });
+  if (editable) {
+    h += '<div class="card"><label class="f" style="margin-top:0">候補を追加</label><input type="text" id="c-title" placeholder="例：〇〇ラーメン">' +
+      '<div class="ferr" id="err-ctitle"></div>' +
+      '<label class="f">ジャンル</label><select id="c-genre">' + GENRES.map(g => '<option value="' + g.id + '">' + g.id + '</option>').join('') + '</select>' +
+      '<label class="f">メモ（任意）</label><input type="text" id="c-memo" placeholder="">' +
+      '<button class="btn block" onclick="addCandidate()">候補に追加</button></div>';
+  }
+  return h;
+}
+function addCandidate() {
+  const t = getTrip(state.tripId);
+  if (!guardEdit(t)) return;
+  const title = val('c-title');
+  setErr('err-ctitle', '');
+  if (!title) { setErr('err-ctitle', 'タイトルを入力してください'); return; }
+  if (!Array.isArray(t.data.candidates)) t.data.candidates = [];
+  const c = { id: uid(), tripId: t.id, title, genre: val('c-genre') || 'その他', memo: val('c-memo') };
+  stampEntry(c, true);
+  t.data.candidates.push(c);
+  t.updatedAt = Date.now();
+  save(); renderPlan();
+  showToast('候補に追加しました');
+}
+function askDeleteCandidate(cid) {
+  const t = getTrip(state.tripId); if (!t) return;
+  if (!guardEdit(t)) return;
+  const c = (t.data.candidates || []).find(x => x.id === cid);
+  confirmModal({
+    title: '候補を削除', danger: true, okLabel: '削除する',
+    body: '「' + esc(c ? c.title : '') + '」を候補リストから削除します。',
+    onOk: () => {
+      t.data.candidates = t.data.candidates.filter(x => x.id !== cid);
+      t.updatedAt = Date.now();
+      save(); renderPlan();
+      showToast('削除しました');
+    }
+  });
+}
+function openCandidateToItem(cid) {
+  const t = getTrip(state.tripId); if (!t) return;
+  if (!guardEdit(t)) return;
+  const c = (t.data.candidates || []).find(x => x.id === cid); if (!c) return;
+  const days = tripDays(t);
+  openModal(modalHead('予定に追加') +
+    '<div class="trip-name" style="font-size:15px">' + esc(c.title || '候補') + '</div>' +
+    '<div class="trip-meta">' + esc(genreOf(c)) + (c.memo ? ' ・ ' + esc(c.memo) : '') + '</div>' +
+    (days.length
+      ? '<label class="f">追加する日</label><select id="cand-day">' + days.map(d => '<option value="' + d + '"' + (d === state.day ? ' selected' : '') + '>' + fmtDate(d) + '</option>').join('') + '</select>' +
+        '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" onclick="doCandidateToItem(\'' + c.id + '\')">追加</button></div>'
+      : '<div class="progress-note">日程が設定された旅行で使えます。先に旅行情報で開始日と終了日を設定してください。</div><div class="actions"><button class="btn" onclick="closeModal()">閉じる</button></div>'));
+}
+function doCandidateToItem(cid) {
+  const t = getTrip(state.tripId); if (!t) return;
+  const c = (t.data.candidates || []).find(x => x.id === cid); if (!c) return;
+  const day = val('cand-day'); if (!day) return;
+  const ni = { id: uid(), tripId: t.id, date: day, kind: 'stay', genre: genreOf(c), title: c.title || '', memo: c.memo || '', startMin: null, stayMin: 60, cost: 0, category: '施設・観光費', payer: '', split: false };
+  stampEntry(ni, true);
+  t.data.items.push(ni);
+  t.data.candidates = t.data.candidates.filter(x => x.id !== cid);
+  t.updatedAt = Date.now();
+  save(); closeModal();
+  showToast(fmtDate(day) + ' の予定に追加しました');
+}
+function addPlaceToCandidates(i) {
+  const r = discoverResults[i]; if (!r) return;
+  const t = getTrip(state.tripId);
+  if (!t) { showToast('先に旅行を選んでください'); return; }
+  if (!guardEdit(t)) return;
+  if (!Array.isArray(t.data.candidates)) t.data.candidates = [];
+  const c = { id: uid(), tripId: t.id, title: r.name || '', genre: '観光', memo: r.formatted_address || '' };
+  stampEntry(c, true);
+  t.data.candidates.push(c);
+  t.updatedAt = Date.now();
+  save();
+  showToast('「' + (r.name || '') + '」を候補リストに入れました');
+}
+
+/* ---------- v2.9：予約控え（費用・宿） ---------- */
+const BOOKING_KINDS = ['交通', '宿泊', '食事', '入場', 'その他'];
+function bookingsHtml(t, editable) {
+  const list = t.data.bookings || [];
+  let h = '<div class="card" style="margin-top:16px"><h2 class="sec" style="margin-top:0">予約控え' + (list.length ? '<span class="count-badge">' + list.length + '件</span>' : '') + '</h2>';
+  if (!list.length) h += '<div class="trip-meta">未登録です。新幹線・ホテル・レストランなどの予約番号や確認ページのURLをまとめておけます。</div>';
+  list.forEach(b => {
+    const link = b.url && /^https?:\/\//i.test(b.url) ? '<a class="maplink" target="_blank" rel="noopener" href="' + esc(b.url) + '">確認ページを開く</a><br>' : '';
+    h += '<div style="margin-top:10px"><b>' + esc(b.title || '予約') + '</b> <span class="tag">' + esc(b.kind || 'その他') + '</span>' +
+      '<div class="trip-meta">' +
+      (b.date ? fmtDate(b.date) + '<br>' : '') +
+      (b.code ? '予約番号：<span class="code-copy" onclick="copyBookingCode(\'' + b.id + '\')">' + esc(b.code) + '</span>（タップでコピー）<br>' : '') +
+      link +
+      (b.memo ? esc(b.memo) : '') +
+      (isSharedTrip(t) && b.byName ? '<br>' + esc(b.byName) : '') +
+      '</div>' +
+      (editable ? '<div class="seg-btns"><button class="btn ghost small" onclick="openBookingEditor(\'' + b.id + '\')">編集</button><button class="btn danger-text small" onclick="askDeleteBooking(\'' + b.id + '\')">削除</button></div>' : '') + '</div>';
+  });
+  h += (editable ? '<button class="btn ghost block" onclick="openBookingEditor(null)">予約控えを追加</button>' : '') + '</div>';
+  return h;
+}
+function openBookingEditor(id) {
+  const t = getTrip(state.tripId);
+  if (!guardEdit(t)) return;
+  const b = id ? (t.data.bookings || []).find(x => x.id === id) : null;
+  const dkey = 'booking-new';
+  const dv = (fid, fallback) => b ? fallback : draftVal(dkey, fid, fallback);
+  const kindOpts = BOOKING_KINDS.map(k => '<option value="' + k + '"' + (dv('bk-kind', b ? (b.kind || 'その他') : '交通') === k ? ' selected' : '') + '>' + k + '</option>').join('');
+  openModal(modalHead(b ? '予約控えを編集' : '予約控えを追加') +
+    '<label class="f">種別</label><select id="bk-kind">' + kindOpts + '</select>' +
+    '<label class="f">タイトル<span class="req">*</span></label><input type="text" id="bk-title" value="' + esc(dv('bk-title', b ? b.title : '')) + '" placeholder="例：のぞみ12号／〇〇ホテル">' +
+    '<div class="ferr" id="err-bktitle"></div>' +
+    '<label class="f">日付（任意）</label><input type="date" id="bk-date" value="' + esc(dv('bk-date', b ? (b.date || '') : (state.day || t.start || ''))) + '">' +
+    '<label class="f">予約番号（任意）</label><input type="text" id="bk-code" value="' + esc(dv('bk-code', b ? (b.code || '') : '')) + '" placeholder="例：ABC12345">' +
+    '<label class="f">確認ページのURL（任意）</label><input type="text" id="bk-url" value="' + esc(dv('bk-url', b ? (b.url || '') : '')) + '" placeholder="https://">' +
+    '<label class="f">メモ（任意）</label><textarea id="bk-memo" placeholder="座席・部屋タイプなど">' + esc(dv('bk-memo', b ? (b.memo || '') : '')) + '</textarea>' +
+    '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" onclick="saveBooking(\'' + (id || '') + '\')">保存</button></div>',
+    () => { if (!b) captureDraft(dkey, ['bk-kind', 'bk-title', 'bk-date', 'bk-code', 'bk-url', 'bk-memo']); });
+}
+function saveBooking(id) {
+  const t = getTrip(state.tripId); if (!t) return;
+  const title = val('bk-title');
+  setErr('err-bktitle', '');
+  if (!title) { setErr('err-bktitle', 'タイトルを入力してください'); return; }
+  if (!Array.isArray(t.data.bookings)) t.data.bookings = [];
+  const data = { kind: val('bk-kind') || 'その他', title, date: val('bk-date'), code: val('bk-code'), url: val('bk-url'), memo: val('bk-memo') };
+  if (id) {
+    const target = t.data.bookings.find(x => x.id === id);
+    Object.assign(target, data);
+    stampEntry(target, false);
+  } else {
+    const nb = Object.assign({ id: uid(), tripId: t.id }, data);
+    stampEntry(nb, true);
+    t.data.bookings.push(nb);
+  }
+  t.updatedAt = Date.now();
+  clearDraft('booking-new');
+  save(); closeModal(); renderPlan();
+}
+function askDeleteBooking(id) {
+  const t = getTrip(state.tripId); if (!t) return;
+  if (!guardEdit(t)) return;
+  const b = (t.data.bookings || []).find(x => x.id === id);
+  confirmModal({
+    title: '予約控えを削除', danger: true, okLabel: '削除する',
+    body: '「' + esc(b ? b.title : '') + '」を削除します。',
+    onOk: () => {
+      t.data.bookings = t.data.bookings.filter(x => x.id !== id);
+      t.updatedAt = Date.now();
+      save(); renderPlan();
+      showToast('削除しました');
+    }
+  });
+}
+function copyTextValue(text) {
+  if (!text) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => showToast('コピーしました')).catch(() => { window.prompt('この内容をコピーしてください', text); });
+  } else {
+    window.prompt('この内容をコピーしてください', text);
+  }
+}
+function copyBookingCode(id) {
+  const t = getTrip(state.tripId); if (!t) return;
+  const b = (t.data.bookings || []).find(x => x.id === id);
+  if (b) copyTextValue(b.code || '');
+}
+
+/* ---------- v2.9：記録・アルバム／更新履歴 ---------- */
+function openAlbumModal() {
+  const t = getTrip(state.tripId); if (!t) return;
+  const editable = canEditTrip(t);
+  const days = tripDays(t);
+  const url = t.data.albumUrl || '';
+  let h = modalHead('記録・アルバム') +
+    '<label class="f" style="margin-top:0">アルバムのURL（Googleフォトなど）</label>';
+  if (editable) h += '<input type="text" id="album-url" value="' + esc(url) + '" placeholder="https://">';
+  else h += '<div class="trip-meta" style="margin-top:0">' + (url ? esc(url) : '未設定です。') + '</div>';
+  if (url && /^https?:\/\//i.test(url)) h += '<a class="btn ghost block" style="text-decoration:none" target="_blank" rel="noopener" href="' + esc(url) + '">アルバムを開く</a>';
+  h += '<div class="divider"><h2 class="sec" style="margin-top:0">日ごとの思い出メモ</h2>';
+  if (!days.length) h += '<div class="progress-note">日程が設定されると、日ごとのメモを残せます。</div>';
+  days.forEach(d => {
+    const mem = dayInfoOf(t, d).memory || '';
+    h += '<label class="f">' + fmtDate(d) + '</label>' + (editable
+      ? '<textarea id="mem-' + d + '" placeholder="その日の感想など">' + esc(mem) + '</textarea>'
+      : '<div class="trip-meta" style="margin-top:0">' + (mem ? esc(mem) : '（未記入）') + '</div>');
+  });
+  h += '</div>';
+  h += editable
+    ? '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" onclick="saveAlbum()">保存</button></div>'
+    : '<div class="actions"><button class="btn" onclick="closeModal()">閉じる</button></div>';
+  openModal(h);
+}
+function saveAlbum() {
+  const t = getTrip(state.tripId); if (!t) return;
+  if (!guardEdit(t)) return;
+  if (!t.data.dayInfo) t.data.dayInfo = {};
+  t.data.albumUrl = val('album-url');
+  tripDays(t).forEach(d => {
+    const el = document.getElementById('mem-' + d);
+    if (!el) return;
+    const cur = Object.assign({}, dayInfoOf(t, d));
+    cur.memory = el.value.trim();
+    if (!cur.altPlan && !cur.memory) delete t.data.dayInfo[d];
+    else t.data.dayInfo[d] = cur;
+  });
+  t.updatedAt = Date.now();
+  save(); closeModal();
+  showToast('記録を保存しました');
+}
+function openHistoryModal() {
+  const t = getTrip(state.tripId); if (!t) return;
+  const rows = [];
+  t.data.items.forEach(x => { if (x.byName && x.stampAt) rows.push({ name: x.byName, at: x.stampAt, act: x.stampAct || '編集', label: x.title || (x.kind === 'move' ? '移動（' + (x.transport || '電車') + '）' : '予定') }); });
+  t.data.expenses.forEach(x => { if (x.byName && x.stampAt) rows.push({ name: x.byName, at: x.stampAt, act: x.stampAct || '編集', label: x.title || x.category || '費用' }); });
+  (t.data.candidates || []).forEach(x => { if (x.byName && x.stampAt) rows.push({ name: x.byName, at: x.stampAt, act: x.stampAct || '編集', label: x.title || '候補' }); });
+  (t.data.bookings || []).forEach(x => { if (x.byName && x.stampAt) rows.push({ name: x.byName, at: x.stampAt, act: x.stampAct || '編集', label: x.title || '予約控え' }); });
+  rows.sort((a, b) => b.at - a.at);
+  const top = rows.slice(0, 20);
+  const fmtAt = ts => { const d = new Date(ts); return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
+  openModal(modalHead('更新履歴') +
+    (top.length
+      ? top.map(r => '<div class="hist-row"><span class="hist-at">' + fmtAt(r.at) + '</span>' + esc(r.name) + 'が「' + esc(r.label) + '」を' + esc(r.act) + '</div>').join('')
+      : '<div class="progress-note">まだ記録がありません。予定や費用を追加・編集すると、ここに表示されます。</div>') +
+    '<div class="actions"><button class="btn" onclick="closeModal()">閉じる</button></div>');
 }
 
 /* ---------- 宿泊施設 ---------- */
@@ -1409,7 +1854,7 @@ function renderSettings() {
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.8<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル）／費用・予算／割り勘・精算／持ち物（テンプレート付き）／宿泊施設／天気（Open-Meteo）／計画表の印刷／Googleマップ連携／Google Maps API連携（キー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／航空便情報（キー設定時）</div></div>';
+    '<div class="trip-meta">TabiLog v2.9<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／Googleマップ連携／Google Maps API連携（キー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／航空便情報（キー設定時）</div></div>';
 }
 async function reloadFromServer() {
   try {
@@ -1447,7 +1892,10 @@ function parseImportTrips(d) {
     return d.trips.map(t => {
       const data = {
         items: (t.data.items || []), expenses: (t.data.expenses || []),
-        packing: (t.data.packing || []), accommodations: (t.data.accommodations || [])
+        packing: (t.data.packing || []), accommodations: (t.data.accommodations || []),
+        candidates: (t.data.candidates || []), bookings: (t.data.bookings || []),
+        dayInfo: (t.data.dayInfo && typeof t.data.dayInfo === 'object' && !Array.isArray(t.data.dayInfo)) ? t.data.dayInfo : {},
+        albumUrl: t.data.albumUrl || ''
       };
       if (t.data.cover) data.cover = t.data.cover;
       return {
@@ -1874,6 +2322,10 @@ function openPrintView(tripId) {
   if (accoms.length) {
     h += '<h2>宿泊</h2>' + accoms.map(a => '<div style="font-size:13.5px;margin-bottom:6px"><b>' + esc(a.name) + '</b> ' + esc(a.address || '') + '<br>チェックイン ' + fmtDate(a.checkInDate) + ' ' + esc(a.checkInTime || '') + (a.lastCheckInTime ? '（最終 ' + esc(a.lastCheckInTime) + '）' : '') + ' ／ チェックアウト ' + fmtDate(a.checkOutDate) + ' ' + esc(a.checkOutTime || '') + (a.room ? ' ／ 部屋 ' + esc(a.room) : '') + (a.memo ? '<br>' + esc(a.memo) : '') + '</div>').join('');
   }
+  const bks = t.data.bookings || [];
+  if (bks.length) {
+    h += '<h2>予約控え</h2>' + bks.map(b => '<div style="font-size:13.5px;margin-bottom:6px"><b>' + esc(b.title || '予約') + '</b>（' + esc(b.kind || 'その他') + '）' + (b.date ? ' ' + fmtDate(b.date) : '') + (b.code ? '<br>予約番号：' + esc(b.code) : '') + (b.url ? '<br>' + esc(b.url) : '') + (b.memo ? '<br>' + esc(b.memo) : '') + '</div>').join('');
+  }
   days.forEach(d => {
     const items = computeDay(t, d);
     const exps = t.data.expenses.filter(e => e.date === d);
@@ -1977,9 +2429,12 @@ function discoverPlacesSearch() {
 }
 function placeCardHtml(r, i) {
   const rating = r.rating ? '評価 ' + r.rating + (r.user_ratings_total ? '（クチコミ ' + r.user_ratings_total + '件）' : '') : '評価情報なし';
+  const tt = getTrip(state.tripId);
+  const canCand = !!(tt && canEditTrip(tt));
   return '<div class="card"><div class="trip-name" style="font-size:15px">' + esc(r.name || '') + '</div>' +
     '<div class="trip-meta">' + esc(r.formatted_address || '') + '<br>' + esc(rating) + '</div>' +
-    '<button class="btn ghost small" style="margin-top:8px" onclick="openAddPlaceModal(' + i + ')">旅行に追加</button></div>';
+    '<button class="btn ghost small" style="margin-top:8px" onclick="openAddPlaceModal(' + i + ')">旅行に追加</button>' +
+    (canCand ? '<button class="btn ghost small" style="margin-top:8px" onclick="addPlaceToCandidates(' + i + ')">候補に入れる</button>' : '') + '</div>';
 }
 function openAddPlaceModal(i) {
   const r = discoverResults[i]; if (!r) return;
@@ -2007,7 +2462,9 @@ function addPlaceToTrip(i) {
   if (!guardEdit(t)) return;
   const day = val('ap-day');
   if (!t || !day) { setFormErr('err-addplace', '日付を選んでください（日程が設定された旅行が対象です）'); return; }
-  t.data.items.push({ id: uid(), tripId: t.id, date: day, kind: 'stay', genre: '観光', title: r.name || '', memo: r.formatted_address || '', startMin: null, stayMin: 60, cost: 0, category: '施設・観光費' });
+  const ni = { id: uid(), tripId: t.id, date: day, kind: 'stay', genre: '観光', title: r.name || '', memo: r.formatted_address || '', startMin: null, stayMin: 60, cost: 0, category: '施設・観光費', payer: '', split: false };
+  stampEntry(ni, true);
+  t.data.items.push(ni);
   t.updatedAt = Date.now();
   save(); closeModal();
   showToast('「' + (r.name || '') + '」を ' + fmtDate(day) + ' の予定に追加しました');
@@ -2179,6 +2636,7 @@ function checkNotifications() {
     if (!t.start || !t.end || today < t.start || today > t.end) return;
     computeDay(t, today).forEach(it => {
       if (it._start == null) return;
+      if (it.done || it.skipped) return;
       if (it._start - s.leadMin <= nowMin && nowMin < it._start) {
         const label = it.kind === 'move' ? ((it.transport || '電車') + 'で移動') : (it.title || '予定');
         fire('i:' + t.id + ':' + today + ':' + it.id + ':' + it._start, 'まもなく：' + label + '（' + fmtMin(it._start) + '）');
