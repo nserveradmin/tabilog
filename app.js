@@ -1,5 +1,5 @@
 'use strict';
-/* TabiLog v2.12 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.13 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps連携（サーバー経由） / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
@@ -1835,7 +1835,7 @@ function renderSettings() {
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.12<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索・所要時間の自動取得（サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／PWA（ホーム画面に追加可能）</div></div>';
+    '<div class="trip-meta">TabiLog v2.13<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索・所要時間の自動取得（サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）</div></div>';
 }
 async function reloadFromServer() {
   try {
@@ -2734,6 +2734,7 @@ function renderAuth(mode) {
   if (mode) authMode = mode;
   const isLogin = authMode === 'login';
   let h = '<div class="auth-wrap">' +
+    '<img class="auth-logo" src="icon-192.png" alt="">' +
     '<div class="page-title">' + (isLogin ? 'ログイン' : 'アカウント登録') + '</div>' +
     '<p class="page-sub">TabiLog の利用にはログインが必要です。旅行データはアカウントに紐づいてサーバーに保存されます。</p>' +
     '<div class="auth-tabs">' +

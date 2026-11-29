@@ -14,7 +14,8 @@ button:disabled{opacity:.45;cursor:default}
 
 /* ----- ヘッダー（ティールのベタ塗りバー） ----- */
 .app-header{position:sticky;top:0;z-index:40;background:var(--accent);color:#fff;display:flex;align-items:center;justify-content:space-between;padding:14px max(18px,calc((100% - 760px)/2 + 18px));box-shadow:0 2px 12px rgba(21,163,184,.28)}
-.logo{font-size:19px;font-weight:800;letter-spacing:.03em;color:#fff}
+.logo{font-size:19px;font-weight:800;letter-spacing:.03em;color:#fff;display:flex;align-items:center;gap:9px}
+.brand-icon{width:26px;height:26px;border-radius:7px;display:block;flex:none}
 body.noauth .tabbar{display:none}
 body.noauth{padding-bottom:24px}
 
@@ -222,6 +223,7 @@ textarea{min-height:64px;resize:vertical}
 a.maplink{color:var(--accent-dark);font-weight:600;text-decoration:none}
 .divider{border-top:1px solid var(--line);margin:16px 0 4px;padding-top:8px}
 .auth-wrap{max-width:440px;margin:26px auto 0}
+.auth-logo{width:72px;height:72px;border-radius:18px;display:block;margin:6px auto 16px}
 .auth-tabs{display:flex;gap:22px;border-bottom:1px solid #E2E2E9;margin-bottom:6px}
 .auth-tab{background:none;border:none;font-size:15px;font-weight:600;color:var(--sub);padding:10px 2px;cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px}
 .auth-tab.active{color:var(--accent-dark);border-bottom-color:var(--accent)}
