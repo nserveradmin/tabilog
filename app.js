@@ -8,7 +8,7 @@ const CATEGORIES = ['交通費', '宿泊費', '食費', '施設・観光費', '�
 const WEEK = ['日', '月', '火', '水', '木', '金', '土'];
 
 let DB = load();
-let state = { tab: 'home', tripId: null, day: null, packTripId: null };
+let state = { tab: 'home', tripId: null, day: null, packTripId: null, showMap: false };
 
 function load() {
   try {
@@ -127,7 +127,7 @@ function renderTrips() {
   h += '<button class="btn block" onclick="openTripEditor(null)">＋ 新しい旅行を作成</button>';
   view.innerHTML = h;
 }
-function openTrip(id) { state.tripId = id; const t = getTrip(id); const today = todayStr(); state.day = (t && t.start && today >= t.start && today <= t.end) ? today : (t ? t.start : null); render(); }
+function openTrip(id) { state.tripId = id; state.showMap = false; const t = getTrip(id); const today = todayStr(); state.day = (t && t.start && today >= t.start && today <= t.end) ? today : (t ? t.start : null); render(); }
 function backToList() { state.tripId = null; render(); }
 
 /* ---------- 旅行詳細・タイムライン ---------- */
@@ -179,6 +179,11 @@ function renderTripDetail() {
   }
   h += '<div class="chips">' + days.map(d => '<button class="chip' + (d === state.day ? ' active' : '') + '" onclick="setDay(\'' + d + '\')">' + fmtDate(d) + '</button>').join('') + '</div>';
 
+  if (hasGmapsKey()) {
+    h += '<button class="btn gray block" style="margin-bottom:10px" onclick="toggleDayMap()">🗺 地図を' + (state.showMap ? '隠す' : '表示') + '</button>';
+    if (state.showMap) h += '<div id="day-map" class="day-map"></div><div id="day-map-msg" class="progress-note"></div>';
+  }
+
   const items = computeDay(t.id, state.day);
   const places = items.filter(i => i.kind === 'stay' && i.title).map(i => i.title);
   h += '<div class="tl">';
@@ -190,9 +195,11 @@ function renderTripDetail() {
     if (it.kind === 'move') {
       h += '<div class="tl-item"><div class="tl-time"><div class="arr">' + fmtMin(it._start) + '</div><div class="dep">↓ ' + fmtMin(it._end) + '</div></div>' +
         '<div class="tl-dot move"><i></i></div>' +
-        '<div class="tl-body move" onclick="openItemEditor(\'' + it.id + '\')"><div class="tl-title">🚃 ' + esc(it.transport || '電車') + 'で移動' + (it.startMin != null ? '<span class="fixed-badge">固定</span>' : '') + '</div>' +
-        '<div class="tl-sub">' + (it.title ? esc(it.title) + ' ／ ' : '') + '所要 ' + (it.travelMin || 0) + '分' + (it.cost ? ' ／ <span class="cost">' + yen(it.cost) + '</span>' : '') + (it.memo ? '<br>' + esc(it.memo) : '') + '</div>' +
-        '<div>' + upDown + '</div></div></div>';
+        '<div class="tl-body move" onclick="openItemEditor(\'' + it.id + '\')"><div class="tl-title">🚃 ' + esc(it.transport || '電車') + 'で移動' + (it.startMin != null ? '<span class="fixed-badge">固定</span>' : '') + (it.durAuto ? '<span class="auto-badge">自動</span>' : '') + '</div>' +
+        '<div class="tl-sub">' + (it.title ? esc(it.title) + ' ／ ' : '') + '所要 ' + (it.travelMin || 0) + '分' + (it.distanceKm ? ' ／ 約' + it.distanceKm + 'km' : '') + (it.cost ? ' ／ <span class="cost">' + yen(it.cost) + '</span>' : '') + (it.memo ? '<br>' + esc(it.memo) : '') + '</div>' +
+        '<div>' + upDown + '</div>' +
+        (hasGmapsKey() ? '<div style="margin-top:6px"><button class="btn sub small" onclick="event.stopPropagation();fetchMoveDuration(\'' + it.id + '\')">所要時間を取得</button></div>' : '') +
+        '</div></div>';
     } else {
       h += '<div class="tl-item"><div class="tl-time"><div class="arr">' + fmtMin(it._start) + '</div><div class="dep">〜 ' + fmtMin(it._end) + '</div></div>' +
         '<div class="tl-dot"><i></i></div>' +
@@ -205,6 +212,7 @@ function renderTripDetail() {
   });
   h += '</div>';
   if (places.length >= 2) h += '<a class="btn sub block" target="_blank" rel="noopener" href="' + mapsDirUrl(places) + '">この日のルートをGoogleマップで開く</a>';
+  if (hasGmapsKey() && items.some(i => i.kind === 'move')) h += '<button class="btn sub block" onclick="fetchAllMoveDurations()">この日の移動時間をまとめて取得</button>';
   h += '<div class="seg-btns"><button class="btn" onclick="openItemEditor(null,\'stay\')">＋ 予定を追加</button><button class="btn sub" onclick="openItemEditor(null,\'move\')">＋ 移動を追加</button></div>';
 
   const exps = tripExpenses(t.id).filter(e => e.date === state.day);
@@ -215,6 +223,7 @@ function renderTripDetail() {
   });
   h += '<button class="btn gray block" onclick="openExpenseEditor()">＋ 費用を追加</button>';
   view.innerHTML = h;
+  if (state.showMap && hasGmapsKey()) initDayMap();
 }
 function setDay(d) { state.day = d; renderTripDetail(); }
 function gotoPacking(tripId) { state.tripId = null; state.tab = 'packing'; state.packTripId = tripId; render(); }
@@ -280,7 +289,8 @@ function openItemEditor(id, kind) {
     fields = '<label class="f">移動手段</label><select id="f-transport">' + trOpts + '</select>' +
       '<label class="f">区間メモ（任意）</label><input type="text" id="f-title" value="' + esc(it ? it.title : '') + '" placeholder="例：京都駅 → 清水道">' +
       '<div class="row2"><div><label class="f">出発時刻（空欄=自動計算）</label><input type="time" id="f-start" value="' + (it && it.startMin != null ? minToTime(it.startMin) : '') + '"></div>' +
-      '<div><label class="f">所要時間（分）</label><input type="number" id="f-dur" min="0" value="' + (it ? (it.travelMin || 0) : 30) + '"></div></div>';
+      '<div><label class="f">所要時間（分）</label><input type="number" id="f-dur" min="0" value="' + (it ? (it.travelMin || 0) : 30) + '"></div></div>' +
+      (it && it.durAuto ? '<div class="progress-note">所要時間は自動取得した値です。変更すると手動設定として保護され、まとめて取得では上書きされません。</div>' : '');
   }
   openModal('<h3>' + (it ? '編集' : (k === 'stay' ? '予定を追加' : '移動を追加')) + '（' + fmtDate(state.day) + '）</h3>' + fields +
     '<div class="row2"><div><label class="f">費用（円）</label><input type="number" id="f-cost" min="0" value="' + (it ? (it.cost || 0) : 0) + '"></div>' +
@@ -297,7 +307,13 @@ function saveItem(id, kind) {
     kind, title, startMin: timeToMin(val('f-start')),
     cost: num('f-cost'), category: val('f-cat') || 'その他', memo: val('f-memo')
   };
-  if (kind === 'stay') data.stayMin = num('f-dur'); else { data.travelMin = num('f-dur'); data.transport = val('f-transport') || '電車'; }
+  if (kind === 'stay') data.stayMin = num('f-dur');
+  else {
+    data.travelMin = num('f-dur'); data.transport = val('f-transport') || '電車';
+    /* 所要時間を手動で変更したら durAuto=false（自動取得で上書きしない）。新規作成も手動扱い */
+    const oldItem = id ? DB.items.find(i => i.id === id) : null;
+    if (!oldItem || (oldItem.travelMin || 0) !== data.travelMin) data.durAuto = false;
+  }
   if (id) Object.assign(DB.items.find(i => i.id === id), data);
   else DB.items.push(Object.assign({ id: uid(), tripId: state.tripId, date: state.day }, data));
   const t = getTrip(state.tripId); if (t) t.updatedAt = Date.now();
@@ -329,9 +345,19 @@ function deleteExpense(id) {
 }
 
 /* ---------- 見つける ---------- */
+let discoverResults = [];
 function renderDiscover() {
+  if (hasGmapsKey()) {
+    view.innerHTML = '<h2 class="sec">見つける</h2>' +
+      '<div class="card"><label class="f" style="margin-top:0">エリア・キーワード</label>' +
+      '<input type="text" id="d-q" placeholder="例：京都 観光スポット">' +
+      '<button class="btn block" onclick="discoverPlacesSearch()">スポットを検索</button>' +
+      '<div class="progress-note">Google Places で検索します。気になる場所はそのまま旅行の予定に追加できます。</div></div>' +
+      '<div id="d-results"></div>';
+    return;
+  }
   view.innerHTML = '<h2 class="sec">見つける</h2>' +
-    '<div class="note-box">おすすめ観光地の自動表示は、情報源（API）が未決定のため準備中です。今はGoogleマップ検索への導線を用意しています。気になる場所は、旅行詳細の「予定を追加」から計画に入れられます。</div>' +
+    '<div class="note-box">おすすめ観光地の自動表示は、情報源（API）が未決定のため準備中です。今はGoogleマップ検索への導線を用意しています。気になる場所は、旅行詳細の「予定を追加」から計画に入れられます。<br>設定タブで Google Maps API キーを設定すると、このタブでスポット検索と旅行への追加ができるようになります。</div>' +
     '<div class="card"><label class="f" style="margin-top:0">エリア・キーワード</label>' +
     '<input type="text" id="d-q" placeholder="例：京都 観光スポット">' +
     '<button class="btn block" onclick="discoverSearch()">Googleマップで探す</button></div>';
@@ -372,14 +398,22 @@ function deletePack(id) { DB.packing = DB.packing.filter(p => p.id !== id); save
 
 /* ---------- 設定 ---------- */
 function renderSettings() {
+  const gk = gmapsKey();
   view.innerHTML = '<h2 class="sec">設定</h2>' +
+    '<div class="card"><div class="trip-name" style="font-size:15px">Google Maps APIキー</div>' +
+    '<div class="trip-meta">状態：' + (gk ? '設定済み' : '未設定') + '<br>キーを設定すると、見つけるタブのスポット検索、移動の所要時間の自動取得、旅行詳細の地図表示が有効になります。</div>' +
+    '<label class="f">APIキー</label><input type="password" id="g-key" value="' + esc(gk) + '" placeholder="AIza..." autocomplete="off">' +
+    '<div class="seg-btns"><button class="btn" onclick="saveGmapsKey()">保存</button><button class="btn sub" onclick="testGmapsKey()">接続テスト</button></div>' +
+    (gk ? '<button class="btn danger block" onclick="clearGmapsKey()">キーを削除</button>' : '') +
+    '<div id="g-test-result" class="progress-note"></div>' +
+    '<div class="progress-note">※ キーはこのブラウザ内にのみ保存されます。外部サーバーには送信されません。</div></div>' +
     '<div class="card"><div class="trip-name" style="font-size:15px">データ管理</div>' +
     '<div class="trip-meta">データはこの端末のブラウザ内に保存されています（アカウント・同期は今後の対応）。</div>' +
     '<button class="btn sub block" onclick="exportData()">データをエクスポート（JSON）</button>' +
     '<label class="btn gray block" style="margin-top:10px">データをインポート<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<button class="btn danger block" onclick="wipeData()">全データを削除</button></div>' +
     '<div class="card"><div class="trip-name" style="font-size:15px">アプリ情報</div>' +
-    '<div class="trip-meta">TabiLog v1.1（プロトタイプ）<br>対応済み：旅行管理／スケジュール（予定・移動の分離、時刻の自動計算）／費用・予算／持ち物／宿泊施設／天気（Open-Meteo）／計画表の印刷／Googleマップ連携（リンク）<br>今後：アカウント・共有／ルート・交通費の自動取得／通知</div></div>';
+    '<div class="trip-meta">TabiLog v1.2（プロトタイプ）<br>対応済み：旅行管理／スケジュール（予定・移動の分離、時刻の自動計算）／費用・予算／持ち物／宿泊施設／天気（Open-Meteo）／計画表の印刷／Googleマップ連携（リンク）／Google Maps API連携（APIキー設定時：スポット検索・所要時間の自動取得・地図表示）<br>今後：アカウント・共有／交通費の自動取得／通知</div></div>';
 }
 function exportData() {
   const blob = new Blob([JSON.stringify(DB, null, 2)], { type: 'application/json' });
@@ -527,4 +561,212 @@ function openPrintView(tripId) {
   const w = window.open('', '_blank');
   if (!w) { alert('ポップアップがブロックされました。ブラウザの設定で許可してください'); return; }
   w.document.write(h); w.document.close(); w.focus();
+}
+
+/* ---------- Google Maps Platform 連携（APIキー設定時のみ有効） ---------- */
+const GMAPS_KEY_LS = 'tabilog_gmaps_key';
+let gmapsPromise = null;
+let gmapsLoadedKey = null;
+function gmapsKey() { try { return localStorage.getItem(GMAPS_KEY_LS) || ''; } catch (e) { return ''; } }
+function hasGmapsKey() { return !!gmapsKey(); }
+function storeGmapsKey(v) {
+  try {
+    if (v) localStorage.setItem(GMAPS_KEY_LS, v); else localStorage.removeItem(GMAPS_KEY_LS);
+  } catch (e) { /* ignore */ }
+  gmapsPromise = null; gmapsLoadedKey = null;
+}
+function saveGmapsKey() {
+  storeGmapsKey(val('g-key'));
+  renderSettings();
+}
+function clearGmapsKey() {
+  if (!confirm('Google Maps APIキーを削除しますか？（連携機能が無効になります）')) return;
+  storeGmapsKey('');
+  renderSettings();
+}
+function testGmapsKey() {
+  storeGmapsKey(val('g-key'));
+  const box = document.getElementById('g-test-result');
+  if (!gmapsKey()) { if (box) box.textContent = 'キーが入力されていません。'; return; }
+  if (box) box.textContent = '接続中…';
+  loadGmaps().then(() => {
+    const b = document.getElementById('g-test-result');
+    if (b) b.textContent = '接続OK：Google Maps API を読み込めました。';
+    renderSettings();
+    const b2 = document.getElementById('g-test-result');
+    if (b2) b2.textContent = '接続OK：Google Maps API を読み込めました。';
+  }).catch(() => {
+    gmapsPromise = null; gmapsLoadedKey = null;
+    const b = document.getElementById('g-test-result');
+    if (b) b.textContent = '接続できませんでした。キーが正しいか、Maps JavaScript API が有効か確認してください。';
+  });
+}
+/* Maps JS API を一度だけ読み込む。キーなし・失敗時は reject し、各機能は静かに無効化される */
+function loadGmaps() {
+  const key = gmapsKey();
+  if (!key) return Promise.reject(new Error('no key'));
+  if (window.google && window.google.maps && window.google.maps.places) return Promise.resolve(window.google.maps);
+  if (gmapsPromise && gmapsLoadedKey === key) return gmapsPromise;
+  gmapsLoadedKey = key;
+  gmapsPromise = new Promise((resolve, reject) => {
+    let done = false;
+    const cbName = '__tabilogGmapsCb';
+    window[cbName] = () => { if (!done) { done = true; resolve(window.google.maps); } };
+    window.gm_authFailure = () => { if (!done) { done = true; reject(new Error('auth failure')); } };
+    const s = document.createElement('script');
+    s.src = 'https://maps.googleapis.com/maps/api/js?key=' + encodeURIComponent(key) + '&libraries=places&language=ja&callback=' + cbName;
+    s.async = true;
+    s.onerror = () => { if (!done) { done = true; reject(new Error('load error')); } };
+    setTimeout(() => { if (!done) { done = true; reject(new Error('timeout')); } }, 15000);
+    document.head.appendChild(s);
+  });
+  return gmapsPromise;
+}
+
+/* ----- 見つける：Places テキスト検索 ----- */
+function discoverPlacesSearch() {
+  const q = val('d-q'); if (!q) { alert('キーワードを入力してください'); return; }
+  const box = document.getElementById('d-results');
+  if (box) box.innerHTML = '<div class="empty">検索中…</div>';
+  loadGmaps().then(() => {
+    const svc = new google.maps.places.PlacesService(document.createElement('div'));
+    svc.textSearch({ query: q }, (results, status) => {
+      if (status !== google.maps.places.PlacesServiceStatus.OK || !results || !results.length) {
+        discoverResults = [];
+        if (box) box.innerHTML = '<div class="empty">見つかりませんでした。</div>';
+        return;
+      }
+      discoverResults = results;
+      box.innerHTML = results.map((r, i) => placeCardHtml(r, i)).join('');
+    });
+  }).catch(() => {
+    discoverResults = [];
+    if (box) box.innerHTML = '<div class="empty">検索できませんでした。設定タブでAPIキーを確認してください。</div>';
+  });
+}
+function placeCardHtml(r, i) {
+  const rating = r.rating ? '★' + r.rating + (r.user_ratings_total ? '（' + r.user_ratings_total + '件のクチコミ）' : '') : '評価情報なし';
+  return '<div class="card"><div class="trip-name" style="font-size:15px">' + esc(r.name || '') + '</div>' +
+    '<div class="trip-meta">' + esc(r.formatted_address || '') + '<br>' + esc(rating) + '</div>' +
+    '<button class="btn sub small" style="margin-top:8px" onclick="openAddPlaceModal(' + i + ')">旅行に追加</button></div>';
+}
+function openAddPlaceModal(i) {
+  const r = discoverResults[i]; if (!r) return;
+  if (!DB.trips.length) { alert('先に旅行を作成してください'); return; }
+  const tripOpts = DB.trips.map(t => '<option value="' + t.id + '">' + esc(t.name || '無題の旅行') + '</option>').join('');
+  openModal('<h3>旅行に追加</h3>' +
+    '<div class="trip-name" style="font-size:15px">' + esc(r.name || '') + '</div>' +
+    '<div class="trip-meta">' + esc(r.formatted_address || '') + '</div>' +
+    '<label class="f">旅行</label><select id="ap-trip" onchange="refreshAddPlaceDays()">' + tripOpts + '</select>' +
+    '<label class="f">日付</label><select id="ap-day"></select>' +
+    '<div class="actions"><button class="btn gray" onclick="closeModal()">キャンセル</button><button class="btn" onclick="addPlaceToTrip(' + i + ')">追加</button></div>');
+  refreshAddPlaceDays();
+}
+function refreshAddPlaceDays() {
+  const t = getTrip(val('ap-trip'));
+  const sel = document.getElementById('ap-day'); if (!sel) return;
+  const days = tripDays(t);
+  sel.innerHTML = days.length ? days.map(d => '<option value="' + d + '">' + fmtDate(d) + '</option>').join('') : '<option value="">（日程未設定の旅行です）</option>';
+}
+function addPlaceToTrip(i) {
+  const r = discoverResults[i]; if (!r) return;
+  const tripId = val('ap-trip'), day = val('ap-day');
+  if (!tripId || !day) { alert('旅行と日付を選んでください（日程が設定された旅行が対象です）'); return; }
+  DB.items.push({ id: uid(), tripId, date: day, kind: 'stay', title: r.name || '', memo: r.formatted_address || '', startMin: null, stayMin: 60, cost: 0, category: '施設・観光費' });
+  const t = getTrip(tripId); if (t) t.updatedAt = Date.now();
+  save(); closeModal();
+  alert('「' + (r.name || '') + '」を ' + fmtDate(day) + ' の予定に追加しました');
+}
+
+/* ----- 旅行詳細：所要時間の自動取得（Directions） ----- */
+function travelModeFor(transport) {
+  switch (transport) {
+    case '車': return 'DRIVING';
+    case '徒歩': return 'WALKING';
+    case '自転車': return 'BICYCLING';
+    case '電車': case 'バス': return 'TRANSIT';
+    default: return null; /* 飛行機など Directions 非対応 */
+  }
+}
+function moveEndpoints(dayList, itemId) {
+  const pos = dayList.findIndex(x => x.id === itemId);
+  if (pos < 0) return null;
+  let origin = '', destination = '';
+  for (let i = pos - 1; i >= 0; i--) { if (dayList[i].kind === 'stay' && dayList[i].title) { origin = dayList[i].title; break; } }
+  for (let i = pos + 1; i < dayList.length; i++) { if (dayList[i].kind === 'stay' && dayList[i].title) { destination = dayList[i].title; break; } }
+  if (!origin || !destination) return null;
+  return { origin, destination };
+}
+function fetchDurationForItem(item) {
+  const mode = travelModeFor(item.transport || '電車');
+  if (!mode) return Promise.resolve(false);
+  const dayList = computeDay(item.tripId, item.date);
+  const ep = moveEndpoints(dayList, item.id);
+  if (!ep) return Promise.resolve(false);
+  return loadGmaps().then(() => new Promise(resolve => {
+    const svc = new google.maps.DirectionsService();
+    svc.route({ origin: ep.origin, destination: ep.destination, travelMode: google.maps.TravelMode[mode] }, (res, status) => {
+      if (status !== 'OK' || !res || !res.routes || !res.routes.length) { resolve(false); return; }
+      const leg = res.routes[0].legs && res.routes[0].legs[0];
+      if (!leg || !leg.duration) { resolve(false); return; }
+      item.travelMin = Math.max(1, Math.round(leg.duration.value / 60));
+      item.durAuto = true;
+      if (leg.distance) item.distanceKm = Math.round(leg.distance.value / 100) / 10;
+      resolve(true);
+    });
+  })).catch(() => false);
+}
+async function fetchMoveDuration(id) {
+  const item = DB.items.find(i => i.id === id); if (!item) return;
+  if (!travelModeFor(item.transport || '電車')) { alert('この移動手段は所要時間の自動取得に対応していません'); return; }
+  if (!moveEndpoints(computeDay(item.tripId, item.date), id)) { alert('前後の予定（場所）がそろっていないため取得できません'); return; }
+  const ok = await fetchDurationForItem(item);
+  if (ok) { save(); renderTripDetail(); }
+  else alert('所要時間を取得できませんでした');
+}
+async function fetchAllMoveDurations() {
+  /* durAuto===false（手動設定）の移動は絶対に上書きしない */
+  const targets = dayItems(state.tripId, state.day).filter(i => i.kind === 'move' && i.durAuto !== false);
+  let done = 0, skipped = 0;
+  for (const item of targets) {
+    const ok = await fetchDurationForItem(item);
+    if (ok) done++; else skipped++;
+  }
+  save(); renderTripDetail();
+  alert('移動時間の取得が完了しました（取得 ' + done + ' 件／スキップ ' + skipped + ' 件）');
+}
+
+/* ----- 旅行詳細：その日の地図表示 ----- */
+function toggleDayMap() { state.showMap = !state.showMap; renderTripDetail(); }
+async function initDayMap() {
+  const el = document.getElementById('day-map');
+  const msg = document.getElementById('day-map-msg');
+  if (!el) return;
+  const t = getTrip(state.tripId);
+  const stays = dayItems(state.tripId, state.day).filter(i => i.kind === 'stay' && i.title);
+  if (!stays.length) { if (msg) msg.textContent = 'この日の予定（場所）がまだありません。'; return; }
+  try {
+    await loadGmaps();
+    if (!document.getElementById('day-map')) return; /* 画面遷移済みなら何もしない */
+    const map = new google.maps.Map(el, { zoom: 13, center: { lat: 35.681, lng: 139.767 } });
+    const geocoder = new google.maps.Geocoder();
+    const bounds = new google.maps.LatLngBounds();
+    let found = 0;
+    await Promise.all(stays.map((s, idx) => new Promise(res => {
+      geocoder.geocode({ address: s.title + (t && t.destination ? ' ' + t.destination : '') }, (results, status) => {
+        if (status === 'OK' && results && results.length) {
+          const loc = results[0].geometry.location;
+          new google.maps.Marker({ map, position: loc, label: String(idx + 1), title: s.title });
+          bounds.extend(loc); found++;
+        }
+        res();
+      });
+    })));
+    if (found) {
+      map.fitBounds(bounds);
+      if (found === 1) map.setZoom(15);
+    } else if (msg) msg.textContent = '場所が見つかりませんでした。';
+  } catch (e) {
+    if (msg) msg.textContent = '地図を読み込めませんでした（APIキーを確認してください）。';
+  }
 }
