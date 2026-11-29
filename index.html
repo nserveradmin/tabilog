@@ -15,22 +15,24 @@
 <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🧳</text></svg>">
 <link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body class="noauth">
 <header class="app-header">
-  <div class="logo">🧳 TabiLog</div>
-  <div class="header-sub">旅行計画・管理</div>
+  <div class="logo">TabiLog</div>
+  <div class="header-meta" id="header-meta"></div>
 </header>
 
 <main id="view"></main>
 
-<nav class="tabbar">
-  <button data-tab="home" class="tab active"><span class="tab-ico">🏠</span>ホーム</button>
-  <button data-tab="trips" class="tab"><span class="tab-ico">🗺️</span>旅行</button>
-  <button data-tab="discover" class="tab"><span class="tab-ico">🔍</span>見つける</button>
-  <button data-tab="packing" class="tab"><span class="tab-ico">🎒</span>持ち物</button>
-  <button data-tab="settings" class="tab"><span class="tab-ico">⚙️</span>設定</button>
+<nav class="tabbar" id="tabbar">
+  <button data-tab="home" class="tab active"><span class="tab-ico" data-icon="home"></span>ホーム</button>
+  <button data-tab="trips" class="tab"><span class="tab-ico" data-icon="map"></span>旅行</button>
+  <button data-tab="discover" class="tab"><span class="tab-ico" data-icon="compass"></span>見つける</button>
+  <button data-tab="packing" class="tab"><span class="tab-ico" data-icon="bag"></span>持ち物</button>
+  <button data-tab="settings" class="tab"><span class="tab-ico" data-icon="sliders"></span>設定</button>
 </nav>
 
+<div id="save-status" class="save-status" style="display:none"></div>
+<div id="toast" class="toast" style="display:none"></div>
 <div id="modal-root"></div>
 <script src="app.js"></script>
 </body>
