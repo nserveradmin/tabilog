@@ -412,14 +412,15 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var info struct {
-		Email string `json:"email"`
-		Name  string `json:"name"`
+		Email         string `json:"email"`
+		EmailVerified bool   `json:"email_verified"`
+		Name          string `json:"name"`
 	}
 	err = func() error {
 		defer uiResp.Body.Close()
 		return json.NewDecoder(uiResp.Body).Decode(&info)
 	}()
-	if err != nil || info.Email == "" {
+	if err != nil || info.Email == "" || !info.EmailVerified {
 		fail("Googleアカウントのメールアドレスが取得できませんでした")
 		return
 	}
