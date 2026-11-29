@@ -4,7 +4,7 @@
 
 仕様書は [docs/spec.md](docs/spec.md)（企画概要・要件定義・UI/UX設計・追加要件・DB設計・技術選定）。
 
-## 現在の実装（v2.10）
+## 現在の実装（v2.11）
 
 フロントエンドはフレームワークなしの HTML/CSS/JavaScript（SPA）。Go + SQLite の単一バイナリサーバー（`server/`）がアカウント・保存・共有を担う。v2.1 で通知・遅延時の調整提案・Googleログイン・航空便情報・運賃取得・おすすめチップを追加し、仕様書の機能はすべて実装済みとなった（OAuth の設定と再デプロイはユーザー作業として残る）。
 
@@ -27,6 +27,13 @@ v2.5 では画面構成を再編した（機能は不変、サーバー変更な
 - **ヘッダーのスリム化**：ワードマークのみにし、「次の旅行まで◯日」のメタ表示は廃止（日数はホームの「次の旅行」カードに一本化）
 - **設定**：Google Maps / Aviationstack の API キーは「高度な設定」の折りたたみ（既定は閉）の中へ移した
 - **旅行の作成モーダル簡素化**：新規作成時は「旅行名・日程・カバー」のみ表示し、目的地・予算・メモは編集時のみ表示する
+
+v2.11 では **PWA 対応**を行った（ブラウザから「ホーム画面に追加」してアプリとしてインストールできる）：
+
+- **manifest.webmanifest**：name/short_name「TabiLog」、lang「ja」、display「standalone」、theme_color「#15A3B8」、background_color「#F2F2F7」。start_url / scope は相対指定（`.`）で、`/tabilog/` のようなパス配下でも壊れない。アイコンは 192（any）/ 512（any）/ 512（maskable）を登録
+- **アイコンは仮アイコン**：ティール（#15A3B8）の角丸に白い線画スーツケース。ファイル名は `icon-192.png` / `icon-512.png` / `icon-maskable-512.png` で固定。本アイコンへ差し替える手順は下記「PWA とアイコン」参照
+- **sw.js（サービスワーカー）**：キャッシュするのはアプリ本体（index.html / style.css / app.js / manifest / アイコン類）のみで、**旅行データなどの API（`/api/`）と認証（`/auth/`）はキャッシュせず常にネットワーク**へ流す。画面遷移・静的ファイルは network-first（失敗時のみキャッシュ）なので、デプロイ後に古い版へ固まることはない。キャッシュ名はバージョン付き（`tabilog-shell-v2.11`）で、activate 時に旧キャッシュを削除する
+- **サーバー側**：`GET /manifest.webmanifest`（`application/manifest+json`）と `GET /sw.js`（`text/javascript`）に明示ハンドラを追加し、FileServer の MIME 推定に頼らないようにした（どちらも `Cache-Control: no-cache`）
 
 v2.10 では **APIキー入力欄を廃止した**（サーバー変更なし。本人の指示「お客様画面にAPIキーの入力を求めるのは不自然なので消して」による）：
 
@@ -123,6 +130,16 @@ v2.6 ではスマホ表示の細部を仕上げた（機能・サーバー変更
 
 公開URL（`https://nserver.taila9210d.ts.net/tabilog`）をブラウザで開き、ログインして使う。未ログインでは利用できない。
 
+### PWA とアイコン
+
+- v2.11 から PWA としてインストールできる。Android（Chrome）はアドレスバーのメニューから「アプリをインストール」、iPhone（Safari）は共有メニューから「ホーム画面に追加」。インストール後は standalone 表示で開き、スプラッシュ画面の背景色は `#F2F2F7`、テーマ色は `#15A3B8`。
+- サービスワーカー（`sw.js`）がキャッシュするのはアプリ本体（HTML/CSS/JS/manifest/アイコン）だけ。旅行データは API 経由でのみ取得し、キャッシュしない（オフラインで旅行データは見られない仕様は従来通り）。
+- **アイコンの差し替え手順**（本アイコンができたら）：
+  1. `icon-192.png`（192×192）、`icon-512.png`（512×512）、`icon-maskable-512.png`（512×512）の3ファイルを、同じファイル名のまま web ルート（このフォルダ直下）に上書きする。maskable はプラットフォーム側で四隅が切り取られるため、絵柄は中央80%の円の内側に収めること
+  2. ファイル名と manifest の記述は変えない（変えるとインストール済み端末に新しいアイコンが届かない場合がある）
+  3. 通常通り再デプロイする。アイコン自体はサービスワーカーのプリキャッシュ対象なので、版数（下記）を上げると確実に差し替わる
+- バージョンを上げるときは `sw.js` の `CACHE_NAME`（例：`tabilog-shell-v2.11`）の版数も一緒に上げること。古いキャッシュは新しいサービスワーカーの activate 時に自動で削除される。
+
 ## サーバー
 
 `server/main.go`（Go + SQLite、単一バイナリ）が API と静的配信を1プロセスで担う。
@@ -144,7 +161,7 @@ v2.6 ではスマホ表示の細部を仕上げた（機能・サーバー変更
 ```bash
 cd server
 go build -o tabilog-server .
-mkdir -p web   # フロントの index.html / app.js / style.css を配置する
+mkdir -p web   # フロント一式（index.html / app.js / style.css / manifest.webmanifest / sw.js / icon-*.png）を配置する
 JWT_SIGNING_KEY=<32文字以上のランダム文字列> DATABASE_PATH=/var/lib/tabilog/tabilog.db ./tabilog-server
 ```
 
@@ -167,6 +184,6 @@ JWT_SIGNING_KEY=<32文字以上のランダム文字列> DATABASE_PATH=/var/lib/
 機能の実装は完了しているが、有効化には以下が残っている：
 
 1. **Googleログイン用の OAuth クライアント**：Google Cloud で OAuth クライアント（Web）を作成し、リダイレクトURI に `https://nserver.taila9210d.ts.net/tabilog/auth/google/callback` を登録。サーバーの環境変数 `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` に設定する
-2. **再デプロイ**：v2.10 のバイナリとフロントを配置し直す（`sudo bash ~/tabilog-deploy/install.sh` を再実行。デプロイキットの中身を v2.10 に差し替えてから）
+2. **再デプロイ**：v2.11 のバイナリとフロントを配置し直す（`sudo bash ~/tabilog-deploy/install.sh` を再実行。デプロイキットの中身を v2.11 に差し替えてから。v2.11 では web ルートに `manifest.webmanifest` / `sw.js` / `icon-192.png` / `icon-512.png` / `icon-maskable-512.png` が増えているので、コピー漏れに注意）
 
 ※クライアント側の APIキー入力は v2.10 で廃止した。Google Maps の自動取得（スポット検索・所要時間/運賃・地図表示）と航空便情報を復活させる場合は、キーをサーバー側で保持する方式（サーバー側キー方式）を別途実装する。
