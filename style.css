@@ -93,12 +93,6 @@ div.wx-line .wx-vals{justify-content:flex-start}
 .day-tools .btn{flex:0 0 auto;white-space:nowrap}
 .exp-date{font-size:12.5px;font-weight:700;color:var(--sub);margin:14px 2px 6px}
 
-/* ----- 高度な設定（折りたたみ、v2.5） ----- */
-details.adv-card{padding:0}
-details.adv-card summary{cursor:pointer;font-weight:700;font-size:15px;padding:18px;list-style:none;display:flex;justify-content:space-between;align-items:center}
-details.adv-card summary::-webkit-details-marker{display:none}
-.adv-hint{font-size:12px;color:var(--sub);font-weight:600}
-.adv-body{padding:0 18px 18px}
 .detail-cover .tag{background:rgba(255,255,255,.20);border:1px solid rgba(255,255,255,.55);color:#fff;vertical-align:4px}
 .cover-swatches{display:flex;gap:8px;flex-wrap:nowrap;margin-top:2px}
 .swatch{position:relative;height:38px;border-radius:12px;border:2px solid transparent;cursor:pointer;padding:0;overflow:hidden;flex:1 1 0;min-width:0}

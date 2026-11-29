@@ -1,5 +1,5 @@
 'use strict';
-/* TabiLog v2.9 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.10 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps API連携 / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
@@ -880,7 +880,7 @@ function renderPlanDiscover(t) {
     h += candidatesHtml(t);
     return h;
   }
-  return '<div class="note-box">この画面でのスポット検索は、設定の「高度な設定」で Google Maps APIキー を設定すると使えます。キーがない場合は Googleマップで検索できます。</div>' +
+  return '<div class="note-box">スポットは Googleマップで検索できます。気になる場所は下の候補リストに控えておくと、あとで予定に追加できます。</div>' +
     '<div class="card"><label class="f" style="margin-top:0">エリア・キーワード</label>' +
     '<input type="text" id="d-q" placeholder="例：京都 観光スポット">' +
     '<div class="ferr" id="err-dq"></div>' +
@@ -1102,7 +1102,7 @@ function openItemEditor(id, kind) {
       '<div id="f-flight-wrap" style="display:none">' +
       '<label class="f">便名</label><input type="text" id="f-flightno" value="' + esc(it ? (it.flightNo || '') : '') + '" placeholder="例：NH105">' +
       '<div class="progress-note" id="f-flightinfo">' + esc(it ? (it.flightInfo || '') : '') + '</div>' +
-      (hasAviationKey() ? '<button class="btn ghost small" onclick="fetchFlightInfo()">運航情報を取得</button>' : '<div class="progress-note">運航情報の取得には、設定タブで Aviationstack APIキー の設定が必要です。</div>') +
+      (hasAviationKey() ? '<button class="btn ghost small" onclick="fetchFlightInfo()">運航情報を取得</button>' : '') +
       '</div>';
   }
   openModal(modalHead((it ? '編集' : (k === 'stay' ? '予定を追加' : '移動を追加')) + '（' + fmtDate(state.day) + '）') +
@@ -1826,35 +1826,19 @@ function discoverChip(el) {
 }
 
 /* ---------- 設定 ---------- */
-let settingsAdvOpen = false;
 function renderSettings() {
-  const gk = gmapsKey();
-  const ak = aviationKey();
   view.innerHTML = '<div class="page-title">設定</div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アカウント</h2>' +
     '<div class="trip-meta">' + esc(account ? account.nickname : '') + '（' + esc(account ? account.email : '') + '）</div>' +
     '<div class="seg-btns"><button class="btn ghost" onclick="reloadFromServer()">再読み込み</button><button class="btn danger-text" onclick="askLogout()">ログアウト</button></div></div>' +
     notifyCardHtml() +
-    '<details class="card adv-card"' + (settingsAdvOpen ? ' open' : '') + ' ontoggle="settingsAdvOpen=this.open"><summary>高度な設定<span class="adv-hint">APIキー</span></summary>' +
-    '<div class="adv-body"><h2 class="sec" style="margin-top:0">Google Maps APIキー</h2>' +
-    '<div class="trip-meta">状態：' + (gk ? '設定済み' : '未設定') + '<br>キーを設定すると、計画タブの「見つける」でのスポット検索、移動の所要時間と運賃の自動取得、「日程」での地図表示が有効になります。</div>' +
-    '<label class="f">APIキー</label><input type="password" id="g-key" value="' + esc(gk) + '" placeholder="AIza..." autocomplete="off">' +
-    '<div class="ferr" id="err-gkey"></div>' +
-    '<div class="seg-btns"><button class="btn ghost-accent" onclick="saveGmapsKey()">保存</button><button class="btn ghost" onclick="testGmapsKey()">接続テスト</button></div>' +
-    (gk ? '<button class="btn danger-text block" onclick="askClearGmapsKey()">キーを削除</button>' : '') +
-    '<div id="g-test-result" class="progress-note"></div>' +
-    '<div class="divider"><h2 class="sec" style="margin-top:0">Aviationstack APIキー（航空便情報）</h2>' +
-    '<div class="trip-meta">状態：' + (ak ? '設定済み' : '未設定') + '<br>キーを設定すると、飛行機の移動で便名から運航情報（航空会社・出発/到着空港・予定時刻・ステータス）を取得できます。</div>' +
-    '<label class="f">APIキー</label><input type="password" id="av-key" value="' + esc(ak) + '" placeholder="access key" autocomplete="off">' +
-    '<div class="seg-btns"><button class="btn ghost-accent" onclick="saveAviationKey()">保存</button>' + (ak ? '<button class="btn danger-text" onclick="askClearAviationKey()">キーを削除</button>' : '') + '</div></div>' +
-    '<div class="progress-note">キーはこのブラウザ内にのみ保存されます。アプリのサーバーには送信されません。</div></div></details>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">データ管理</h2>' +
     '<div class="trip-meta">旅行データはサーバーに保存されています。エクスポートは現在のサーバーデータから生成します。インポートした旅行は新しい旅行として追加されます。</div>' +
     '<button class="btn ghost block" onclick="exportData()">エクスポート（JSON）</button>' +
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.9<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／Googleマップ連携／Google Maps API連携（キー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／航空便情報（キー設定時）</div></div>';
+    '<div class="trip-meta">TabiLog v2.10<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／Googleマップ連携／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案</div></div>';
 }
 async function reloadFromServer() {
   try {
@@ -2343,45 +2327,12 @@ function openPrintView(tripId) {
   w.document.write(h); w.document.close(); w.focus();
 }
 
-/* ---------- Google Maps Platform 連携（APIキー設定時のみ有効） ---------- */
+/* ---------- Google Maps Platform 連携（キーがある場合のみ有効。v2.10以降、キー入力UIは廃止し起動時に旧キーを削除する） ---------- */
 const GMAPS_KEY_LS = 'tabilog_gmaps_key';
 let gmapsPromise = null;
 let gmapsLoadedKey = null;
 function gmapsKey() { try { return localStorage.getItem(GMAPS_KEY_LS) || ''; } catch (e) { return ''; } }
 function hasGmapsKey() { return !!gmapsKey(); }
-function storeGmapsKey(v) {
-  try {
-    if (v) localStorage.setItem(GMAPS_KEY_LS, v); else localStorage.removeItem(GMAPS_KEY_LS);
-  } catch (e) { /* ignore */ }
-  gmapsPromise = null; gmapsLoadedKey = null;
-}
-function saveGmapsKey() {
-  setErr('err-gkey', '');
-  storeGmapsKey(val('g-key'));
-  renderSettings();
-  showToast('APIキーを保存しました');
-}
-function askClearGmapsKey() {
-  confirmModal({
-    title: 'APIキーを削除', danger: true, okLabel: '削除する',
-    body: 'Google Maps APIキーを削除します。スポット検索・所要時間の自動取得・地図表示が無効になります。',
-    onOk: () => { storeGmapsKey(''); renderSettings(); showToast('キーを削除しました'); }
-  });
-}
-function testGmapsKey() {
-  storeGmapsKey(val('g-key'));
-  const box = document.getElementById('g-test-result');
-  if (!gmapsKey()) { setErr('err-gkey', 'キーが入力されていません'); return; }
-  if (box) box.textContent = '接続中…';
-  loadGmaps().then(() => {
-    const b = document.getElementById('g-test-result');
-    if (b) b.textContent = '接続できました。Google Maps API を読み込めました。';
-  }).catch(() => {
-    gmapsPromise = null; gmapsLoadedKey = null;
-    const b = document.getElementById('g-test-result');
-    if (b) b.textContent = '接続できませんでした。キーが正しいか、Maps JavaScript API が有効か確認してください。';
-  });
-}
 /* Maps JS API を一度だけ読み込む。キーなし・失敗時は reject し、各機能は静かに無効化される */
 function loadGmaps() {
   const key = gmapsKey();
@@ -2424,7 +2375,7 @@ function discoverPlacesSearch() {
     });
   }).catch(() => {
     discoverResults = [];
-    if (box) box.innerHTML = '<div class="empty">検索できませんでした。設定タブでAPIキーを確認してください。</div>';
+    if (box) box.innerHTML = '<div class="empty">検索できませんでした。時間をおいてもう一度お試しください。</div>';
   });
 }
 function placeCardHtml(r, i) {
@@ -2577,7 +2528,7 @@ async function initDayMap() {
       if (found === 1) map.setZoom(15);
     } else if (msg) msg.textContent = '場所が見つかりませんでした。';
   } catch (e) {
-    if (msg) msg.textContent = '地図を読み込めませんでした。APIキーを確認してください。';
+    if (msg) msg.textContent = '地図を読み込めませんでした。';
   }
 }
 
@@ -2787,14 +2738,6 @@ const AVIATION_KEY_LS = 'tabilog_aviation_key';
 let editingFlightInfo = '';
 function aviationKey() { try { return localStorage.getItem(AVIATION_KEY_LS) || ''; } catch (e) { return ''; } }
 function hasAviationKey() { return !!aviationKey(); }
-function saveAviationKey() { try { localStorage.setItem(AVIATION_KEY_LS, val('av-key')); } catch (e) { /* ignore */ } renderSettings(); showToast('APIキーを保存しました'); }
-function askClearAviationKey() {
-  confirmModal({
-    title: 'APIキーを削除', danger: true, okLabel: '削除する',
-    body: 'Aviationstack APIキーを削除します。運航情報の取得が無効になります。',
-    onOk: () => { try { localStorage.removeItem(AVIATION_KEY_LS); } catch (e) { /* ignore */ } renderSettings(); showToast('キーを削除しました'); }
-  });
-}
 function toggleFlightFields() {
   const sel = document.getElementById('f-transport');
   const wrap = document.getElementById('f-flight-wrap');
@@ -2817,7 +2760,7 @@ async function fetchFlightInfo() {
   const box = document.getElementById('f-flightinfo');
   if (!no) { if (box) box.textContent = '便名を入力してください。'; return; }
   const key = aviationKey();
-  if (!key) { if (box) box.textContent = '設定タブで Aviationstack APIキーを設定してください。'; return; }
+  if (!key) { if (box) box.textContent = '運航情報は現在利用できません。'; return; }
   if (box) box.textContent = '取得中…';
   try {
     const res = await fetch('https://api.aviationstack.com/v1/flights?access_key=' + encodeURIComponent(key) + '&flight_iata=' + encodeURIComponent(no.replace(/\s+/g, '').toUpperCase()));
@@ -2985,6 +2928,8 @@ async function handleGoogleTokenFromHash() {
   return true;
 }
 async function boot() {
+  /* v2.10：APIキー入力を廃止したため、旧バージョンで保存されたキーが残っていたら削除する */
+  try { localStorage.removeItem(GMAPS_KEY_LS); localStorage.removeItem(AVIATION_KEY_LS); } catch (e) { /* ignore */ }
   captureJoinTokenFromHash();
   loadAppConfig().then(() => { if (!account && !authToken) renderAuth(authMode); });
   if (await handleGoogleTokenFromHash()) return;
