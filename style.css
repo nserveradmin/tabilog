@@ -75,6 +75,10 @@ button.wx-line{cursor:pointer;font-family:inherit}
 .wx-main{flex:1 1 auto;min-width:0}
 .wx-vals{flex:0 0 auto;display:flex;align-items:center;gap:10px;font-weight:700}
 .wx-pop{color:var(--accent-dark);font-weight:600}
+@media (max-width:480px){
+div.wx-line{flex-direction:column;align-items:stretch;gap:4px}
+div.wx-line .wx-vals{justify-content:flex-start}
+}
 
 /* ----- 計画タブ先頭の情報カード（コンパクト、v2.6） ----- */
 .plan-info{padding:12px 16px}
@@ -218,6 +222,7 @@ textarea{min-height:64px;resize:vertical}
 .warn-note{color:var(--danger);font-size:13.5px;line-height:1.7;margin-top:8px}
 .seg-btns{display:flex;gap:10px;margin-top:12px}
 .seg-btns .btn{flex:1}
+.tl-add-btns{margin-bottom:16px}
 .back-row{margin:4px 0 12px}
 .back-link{background:none;border:none;color:var(--sub);font-size:14px;cursor:pointer;padding:4px 0;display:inline-flex;align-items:center;gap:4px}
 .back-link svg{width:18px;height:18px}
