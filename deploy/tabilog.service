@@ -1,0 +1,15 @@
+[Unit]
+Description=TabiLog server
+After=network.target
+
+[Service]
+Type=simple
+User=tabilog
+WorkingDirectory=/opt/tabilog
+ExecStart=/opt/tabilog/tabilog-server
+EnvironmentFile=/etc/tabilog/tabilog.env
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
