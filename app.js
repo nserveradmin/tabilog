@@ -1,5 +1,5 @@
 'use strict';
-/* TabiLog v2.5 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.6 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps API連携 / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
@@ -662,9 +662,9 @@ function renderPlan() {
     (editable ? '<button onclick="closePlanMenu();openDuplicateModal(\'' + t.id + '\')">複製</button>' : '') +
     (isOwnerTrip ? '<button class="danger" onclick="closePlanMenu();askDeleteTrip(\'' + t.id + '\')">削除</button>' : '') +
     '</div></div></div>';
-  h += '<div class="card"><div class="kv"><span class="k">目的地</span><span class="v" style="overflow-wrap:anywhere">' + (t.destination ? esc(t.destination) : '未設定') + '</span></div>' +
+  h += '<div class="card plan-info"><div class="kv"><span class="k">目的地</span><span class="v" style="overflow-wrap:anywhere">' + (t.destination ? esc(t.destination) : '未設定') + '</span></div>' +
     '<div class="kv"><span class="k">日程</span><span class="v">' + (t.start ? fmtDate(t.start) + ' 〜 ' + fmtDate(t.end) : '未設定') + '</span></div>' +
-    (t.memo ? '<div class="trip-meta" style="margin-top:6px">' + esc(t.memo) + '</div>' : '') + '</div>';
+    (t.memo ? '<div class="plan-memo">' + esc(t.memo) + '</div>' : '') + '</div>';
   if (!editable) h += '<div class="note-box">この旅行は閲覧専用です。編集はできません。</div>';
   const subs = [['schedule', '日程'], ['costs', '費用・宿'], ['packing', '持ち物'], ['discover', '見つける']];
   h += '<div class="subtabs">' + subs.map(s => '<button class="subtab' + (state.sub === s[0] ? ' active' : '') + '" onclick="setPlanSub(\'' + s[0] + '\')">' + s[1] + '</button>').join('') + '</div>';
@@ -694,9 +694,10 @@ function wxLineHtml(t) {
   if (w.error) return '<button class="wx-line" onclick="fetchWeather(\'' + t.id + '\')"><span>天気を取得できませんでした</span><span class="wx-re">タップで再取得</span></button>';
   const d = w.days.find(x => x.date === state.day) || w.days[0];
   if (!d) return '<button class="wx-line" onclick="fetchWeather(\'' + t.id + '\')"><span>天気：未取得</span><span class="wx-re">タップで取得</span></button>';
-  return '<div class="wx-line"><span>' + esc(w.placeName || t.destination) + '　' + fmtDate(d.date) + '：' + wxLabel(d.code) + '　' +
-    (d.tmax != null ? Math.round(d.tmax) + '°' : '--') + ' / ' + (d.tmin != null ? Math.round(d.tmin) + '°' : '--') +
-    (d.pop != null ? '（降水 ' + d.pop + '%）' : '') + '</span><button class="wx-re" onclick="fetchWeather(\'' + t.id + '\')">更新</button></div>';
+  return '<div class="wx-line"><span class="wx-main">' + esc(w.placeName || t.destination) + '　' + fmtDate(d.date) + '：' + wxLabel(d.code) + '</span>' +
+    '<span class="wx-vals"><span>' + (d.tmax != null ? Math.round(d.tmax) + '°' : '--') + ' / ' + (d.tmin != null ? Math.round(d.tmin) + '°' : '--') + '</span>' +
+    (d.pop != null ? '<span class="wx-pop">降水 ' + d.pop + '%</span>' : '') +
+    '<button class="wx-re" onclick="fetchWeather(\'' + t.id + '\')">更新</button></span></div>';
 }
 function dayToolsHtml(t, editable) {
   const items = state.day ? computeDay(t, state.day) : [];
@@ -778,8 +779,8 @@ function renderPlanCosts(t, editable) {
   if (editable) h += '<button class="textlink" onclick="openExpenseEditor()">費用を追加</button>';
 
   const accoms = t.data.accommodations;
-  h += '<div class="card" style="margin-top:16px"><h2 class="sec" style="margin-top:0">宿泊施設</h2>';
-  if (!accoms.length) h += '<div class="trip-meta">未登録です。ホテルや旅館の情報を登録できます。</div>';
+  h += '<div class="card" style="margin-top:16px"><h2 class="sec" style="margin-top:0">宿泊施設' + (accoms.length ? '<span class="count-badge">' + accoms.length + '件</span>' : '') + '</h2>';
+  if (!accoms.length) h += '<div class="trip-meta">未登録です。下のボタンから追加できます。</div>';
   accoms.forEach(a => {
     h += '<div style="margin-top:10px"><b>' + esc(a.name) + '</b>' +
       '<div class="trip-meta">' + (a.address ? esc(a.address) + ' ／ <a class="maplink" target="_blank" rel="noopener" href="' + mapsSearchUrl(a.address || a.name) + '">地図を開く</a><br>' : '') +
@@ -1053,6 +1054,7 @@ function openItemEditor(id, kind) {
     '<div><label class="f">費目</label><select id="f-cat">' + catOpts + '</select></div></div>' +
     '<label class="f">支払った人（任意）</label><input type="text" id="f-payer" list="payer-list" value="' + esc(dv('f-payer', it ? (it.payer || '') : '')) + '" placeholder="例：' + esc(account ? account.nickname : '名前') + '">' +
     '<datalist id="payer-list">' + payerCandidates(t).map(n => '<option value="' + esc(n) + '">').join('') + '</datalist>' +
+    '<div class="field-note">同じ名前で入力すると自動で集計されます</div>' +
     '<label class="checkline"><input type="checkbox" id="f-split"' + (it && it.split ? ' checked' : '') + '><span>この費用を割り勘する</span></label>' +
     '<label class="f">メモ</label><textarea id="f-memo" placeholder="予約情報など">' + esc(dv('f-memo', it ? it.memo : '')) + '</textarea>' +
     '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" onclick="saveItem(\'' + (id || '') + '\',\'' + k + '\')">保存</button></div>' +
@@ -1135,6 +1137,7 @@ function openExpenseEditor(id) {
     '<div class="ferr" id="err-amount"></div>' +
     '<label class="f">支払った人（任意）</label><input type="text" id="f-payer" list="payer-list" value="' + esc(dv('f-payer', e ? (e.payer || '') : '')) + '" placeholder="例：' + esc(account ? account.nickname : '名前') + '">' +
     '<datalist id="payer-list">' + payerCandidates(t).map(n => '<option value="' + esc(n) + '">').join('') + '</datalist>' +
+    '<div class="field-note">同じ名前で入力すると自動で集計されます</div>' +
     '<label class="checkline"><input type="checkbox" id="f-split"' + (e ? (e.split ? ' checked' : '') : ' checked') + '><span>この費用を割り勘する</span></label>' +
     '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" onclick="saveExpense(\'' + (id || '') + '\')">保存</button></div>',
     () => { if (!e) captureDraft(dkey, ['f-title', 'f-amount', 'f-cat', 'f-payer']); });
@@ -1403,7 +1406,7 @@ function renderSettings() {
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.5<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル）／費用・予算／割り勘・精算／持ち物（テンプレート付き）／宿泊施設／天気（Open-Meteo）／計画表の印刷／Googleマップ連携／Google Maps API連携（キー設定時）／アカウント・共有（メール招待・招待リンク、オーナー/管理者/編集者/閲覧者）／旅行の複製／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／航空便情報（キー設定時）</div></div>';
+    '<div class="trip-meta">TabiLog v2.6<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル）／費用・予算／割り勘・精算／持ち物（テンプレート付き）／宿泊施設／天気（Open-Meteo）／計画表の印刷／Googleマップ連携／Google Maps API連携（キー設定時）／アカウント・共有（メール招待・招待リンク、オーナー/管理者/編集者/閲覧者）／旅行の複製／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／航空便情報（キー設定時）</div></div>';
 }
 async function reloadFromServer() {
   try {

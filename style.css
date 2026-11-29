@@ -72,7 +72,21 @@ h2.sec:first-child{margin-top:6px}
 .wx-line{display:flex;justify-content:space-between;align-items:center;gap:10px;background:var(--surface);border:none;border-radius:14px;box-shadow:var(--shadow-sm);padding:11px 14px;font-size:13.5px;margin-bottom:12px;width:100%;text-align:left;color:var(--text);line-height:1.55}
 button.wx-line{cursor:pointer;font-family:inherit}
 .wx-re{color:var(--accent-dark);font-weight:700;background:none;border:none;cursor:pointer;font-size:12.5px;padding:0;flex:0 0 auto;font-family:inherit}
-.day-tools{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+.wx-main{flex:1 1 auto;min-width:0}
+.wx-vals{flex:0 0 auto;display:flex;align-items:center;gap:10px;font-weight:700}
+.wx-pop{color:var(--accent-dark);font-weight:600}
+
+/* ----- 計画タブ先頭の情報カード（コンパクト、v2.6） ----- */
+.plan-info{padding:12px 16px}
+.plan-info .kv{font-size:13px;padding:3px 0}
+.plan-memo{color:var(--sub);font-size:12.5px;line-height:1.55;margin-top:5px;overflow-wrap:anywhere}
+
+/* ----- 件数バッジ・フォーム補足文（v2.6） ----- */
+.count-badge{display:inline-block;background:var(--accent-soft);color:var(--accent-dark);border-radius:999px;font-size:11px;font-weight:700;line-height:1;padding:3px 8px;margin-left:8px;vertical-align:2px;letter-spacing:0}
+.field-note{font-size:12px;color:var(--sub);margin-top:5px;line-height:1.5}
+.day-tools{display:flex;flex-wrap:nowrap;gap:8px;margin-bottom:12px;overflow-x:auto;-webkit-overflow-scrolling:touch;padding-bottom:2px;scrollbar-width:none}
+.day-tools::-webkit-scrollbar{display:none}
+.day-tools .btn{flex:0 0 auto;white-space:nowrap}
 .exp-date{font-size:12.5px;font-weight:700;color:var(--sub);margin:14px 2px 6px}
 
 /* ----- 高度な設定（折りたたみ、v2.5） ----- */
@@ -82,8 +96,8 @@ details.adv-card summary::-webkit-details-marker{display:none}
 .adv-hint{font-size:12px;color:var(--sub);font-weight:600}
 .adv-body{padding:0 18px 18px}
 .detail-cover .tag{background:rgba(255,255,255,.20);border:1px solid rgba(255,255,255,.55);color:#fff;vertical-align:4px}
-.cover-swatches{display:flex;gap:9px;flex-wrap:wrap;margin-top:2px}
-.swatch{position:relative;width:56px;height:42px;border-radius:12px;border:2px solid transparent;cursor:pointer;padding:0;overflow:hidden;flex:0 0 auto}
+.cover-swatches{display:flex;gap:8px;flex-wrap:nowrap;margin-top:2px}
+.swatch{position:relative;height:38px;border-radius:12px;border:2px solid transparent;cursor:pointer;padding:0;overflow:hidden;flex:1 1 0;min-width:0}
 .swatch span{position:absolute;left:0;right:0;bottom:3px;font-size:10.5px;font-weight:700;color:#fff;text-shadow:0 1px 4px rgba(30,41,59,.4);text-align:center}
 .swatch.sel{border-color:var(--accent-dark);box-shadow:0 0 0 2px var(--accent-soft)}
 
@@ -238,9 +252,8 @@ a.maplink{color:var(--accent-dark);font-weight:600;text-decoration:none}
 .tpl-line{margin-top:10px}
 .tpl-line .memo{color:var(--sub);font-size:12px}
 
-/* ----- 保存状態・トースト ----- */
-.save-status{position:fixed;right:14px;bottom:calc(164px + env(safe-area-inset-bottom));z-index:40;font-size:12.5px;color:var(--sub);background:var(--surface);border:none;border-radius:999px;box-shadow:var(--shadow-sm);padding:6px 12px;display:flex;align-items:center;gap:8px}
-body.noauth .save-status{bottom:18px}
-.save-status .retry{color:var(--accent-dark);font-weight:700;background:none;border:none;cursor:pointer;font-size:12.5px;padding:0}
+/* ----- 保存状態（ヘッダー内、v2.6）・トースト ----- */
+.save-status{font-size:12px;color:#fff;background:rgba(255,255,255,.22);border:1px solid rgba(255,255,255,.4);border-radius:999px;padding:5px 11px;display:flex;align-items:center;gap:8px;white-space:nowrap}
+.save-status .retry{color:#fff;font-weight:700;background:none;border:none;cursor:pointer;font-size:12px;padding:0;text-decoration:underline}
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(110px + env(safe-area-inset-bottom));z-index:60;background:var(--text);color:#fff;font-size:13.5px;line-height:1.55;border-radius:999px;padding:10px 18px;max-width:calc(100vw - 40px);text-align:center;box-shadow:0 4px 18px rgba(30,41,59,.22)}
 body.noauth .toast{bottom:26px}
