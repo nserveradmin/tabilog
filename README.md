@@ -4,11 +4,20 @@
 
 仕様書は [docs/spec.md](docs/spec.md)（企画概要・要件定義・UI/UX設計・追加要件・DB設計・技術選定）。
 
-## 現在の実装（v2.3）
+## 現在の実装（v2.4）
 
 フロントエンドはフレームワークなしの HTML/CSS/JavaScript（SPA）。Go + SQLite の単一バイナリサーバー（`server/`）がアカウント・保存・共有を担う。v2.1 で通知・遅延時の調整提案・Googleログイン・航空便情報・運賃取得・おすすめチップを追加し、仕様書の機能はすべて実装済みとなった（外部キー/OAuth の発行・入力と再デプロイはユーザー作業として残る）。
 
 v2.2 では UI を全面リデザインし、**ログイン必須**に変更した。v2.3 では見た目を参考アプリ「tabiori」のデザイン言語に寄せたリスキンを行った（機能・API・データ形状は不変）。
+
+v2.4 では以下の機能を追加した：
+
+- **割り勘・精算**：費用と予定/移動の費用に「支払った人（payer）」と「割り勘するかどうか（split）」を持たせ、旅行詳細の費用カードに精算セクションを表示。割り勘対象の合計を参加者で等分し、「誰が誰にいくら払うか」を一覧表示する。payer 未設定の費用は精算に含めず、その旨を注記する。データは従来通り data JSON 内に保存する（サーバー変更なし）
+- **招待リンク**：共有モーダルから役割（編集者/閲覧者）付きの招待リンクを発行・失効できる。リンクは `/#join=<token>` 形式で、開いた人がログイン後に参加確認モーダルから参加する。サーバーに `invite_links` テーブルと専用エンドポイントを追加した
+- **旅行の複製**：旅行カードと詳細の「その他」から、タイトルと日程（同じ日程／開始日を指定してずらす）を選んで全データを複製できる。共有メンバーはコピーしない
+- **持ち物テンプレート**：定番セット5種（基本／海／山・キャンプ／海外／冬の旅行）から項目を選んで追加できるほか、他の旅行の持ち物を取り込める（同名はスキップ）
+- **予定のジャンル**：予定（滞在）にジャンル（観光／食事／宿泊／買い物／体験／その他）を付け、タイムラインに線画アイコンとジャンル名を表示する
+- **サンプル旅行**：旅行が1件もないときの空状態に「サンプルで試す」を追加。箱根1泊2日のサンプル旅行を作成してそのまま開く
 
 ### ログイン必須（v2.2）
 
@@ -34,8 +43,10 @@ v2.2 では UI を全面リデザインし、**ログイン必須**に変更し�
   - 時刻を手動設定した項目は「固定」として再計算で上書きしない
   - 移動手段は区間ごとに選択（初期値：電車）
 - 費用・予算：費目別集計、使用額・予算・残額の表示、予定に紐づかない費用の登録
+- 割り勘・精算：費用に支払った人と割り勘フラグを記録し、参加者で等分した精算結果（誰が誰にいくら）を表示
+- 予定のジャンル：観光／食事／宿泊／買い物／体験／その他を線画アイコン付きで表示
 - 宿泊施設：チェックイン/最終チェックイン/チェックアウト、部屋番号、予約メモ
-- 持ち物リスト：旅行ごとにチェック管理
+- 持ち物リスト：旅行ごとにチェック管理。テンプレート（基本／海／山・キャンプ／海外／冬の旅行）からの追加と、他の旅行からの取り込みに対応
 - 天気：Open-Meteo（APIキー不要）で目的地の予報を表示
 - Googleマップ連携：スポットを開く／その日のルートを開く（リンク形式、APIキー不要）
 - Google Maps API（設定タブでキーを入力した場合）：見つけるタブでの場所検索と旅行への追加、移動の所要時間の自動取得（手動設定した所要時間は上書きしない）、その日の地図表示
@@ -52,6 +63,9 @@ v2.2 では UI を全面リデザインし、**ログイン必須**に変更し�
 - **Googleログイン**：サーバーに Google OAuth クライアントが設定されている場合のみ有効（下記環境変数）。アカウントカードに「Googleでログイン」ボタンが表示され、コールバックでメールアドレスの既存ユーザーに紐付け（なければ新規作成し、同意日時はコールバック通過時点で記録）。JWT は `/#token=` フラグメントでアプリに渡される
 - **サーバー保存**：旅行データはサーバーが正。編集は2秒デバウンスで自動保存され、保存状態が画面に表示される。サーバー側で更新されていた場合は競合を検知して最新を読み込む
 - **共有**：旅行ごとにメンバーをメールアドレスで招待。役割は オーナー／管理者／編集者／閲覧者。閲覧者には編集系の操作が一切表示されない。旅行カードには共有状態（共有中／共有・役割）がテキストラベルで表示される
+- **招待リンク**：オーナー/管理者が役割（編集者/閲覧者）付きのリンクを発行でき、リンクを開いた人はログイン後に参加できる。発行済みリンクはいつでも失効できる
+- **旅行の複製**：予定・費用・持ち物・宿泊・カバーを丸ごとコピーして新しい旅行を作成（日程は同じ日程か、開始日を指定してずらす）。共有メンバーは引き継がない
+- **サンプル旅行**：旅行ゼロのときに「サンプルで試す」から箱根1泊2日のサンプルを作成できる
 
 ## 使い方
 
@@ -82,7 +96,7 @@ mkdir -p web   # フロントの index.html / app.js / style.css を配置する
 JWT_SIGNING_KEY=<32文字以上のランダム文字列> DATABASE_PATH=/var/lib/tabilog/tabilog.db ./tabilog-server
 ```
 
-- API：`POST /api/auth/register`、`POST /api/auth/login`、`GET /api/auth/me`、`GET /api/config`（Googleログインの有効可否）、`GET /auth/google/start`、`GET /auth/google/callback`、`GET/POST /api/trips`、`PUT/DELETE /api/trips/:id`、`GET/POST /api/trips/:id/members`、`PUT/DELETE /api/trips/:id/members/:userId`、`GET /health`
+- API：`POST /api/auth/register`、`POST /api/auth/login`、`GET /api/auth/me`、`GET /api/config`（Googleログインの有効可否）、`GET /auth/google/start`、`GET /auth/google/callback`、`GET/POST /api/trips`、`PUT/DELETE /api/trips/:id`、`GET/POST /api/trips/:id/members`、`PUT/DELETE /api/trips/:id/members/:userId`、`POST/GET /api/trips/:id/invite-links`、`DELETE /api/trips/:id/invite-links/:token`、`GET /api/invite-links/:token`、`POST /api/invite-links/:token/accept`、`GET /health`
 - レート制限（ログイン10回/分、登録5回/分、IP単位）、セキュリティヘッダー、JSONボディ上限12MB
 - 旅行の保存はヘッダー項目＋ `data` JSON（items/expenses/packing/accommodations）の一括保存で、更新時は `baseUpdatedAt` による楽観チェック（競合時は 409 でサーバー側コピーを返す）
 
@@ -103,4 +117,4 @@ JWT_SIGNING_KEY=<32文字以上のランダム文字列> DATABASE_PATH=/var/lib/
 1. **Google Maps APIキー**：Google Cloud でキーを発行し（Maps JavaScript API / Places API / Directions API / Geocoding API を有効化）、アプリの設定タブに貼る
 2. **Aviationstack APIキー**：Aviationstack でキーを発行し、アプリの設定タブに貼る（航空便情報の取得に必要）
 3. **Googleログイン用の OAuth クライアント**：Google Cloud で OAuth クライアント（Web）を作成し、リダイレクトURI に `https://nserver.taila9210d.ts.net/tabilog/auth/google/callback` を登録。サーバーの環境変数 `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` に設定する
-4. **再デプロイ**：v2.3 のバイナリとフロントを配置し直す（`sudo bash ~/tabilog-deploy/install.sh` を再実行。デプロイキットの中身を v2.3 に差し替えてから）
+4. **再デプロイ**：v2.4 のバイナリとフロントを配置し直す（`sudo bash ~/tabilog-deploy/install.sh` を再実行。デプロイキットの中身を v2.4 に差し替えてから）

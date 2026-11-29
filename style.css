@@ -195,6 +195,25 @@ a.maplink{color:var(--accent-dark);font-weight:600;text-decoration:none}
 .member-row .who .em{font-size:12.5px;color:var(--sub);overflow-wrap:anywhere}
 .member-row select{width:auto;padding:6px;font-size:13px}
 
+/* ----- ジャンル（v2.4） ----- */
+.genre-ico{display:inline-flex;vertical-align:-3px;margin-right:6px;color:var(--sub);line-height:0}
+.genre-picker{display:flex;gap:8px;flex-wrap:wrap;margin-top:2px}
+.genre-chip{display:inline-flex;align-items:center;gap:6px;border:none;background:var(--surface);color:var(--text);border-radius:999px;padding:8px 13px;font-size:13px;cursor:pointer;box-shadow:var(--shadow-sm)}
+.genre-chip svg{color:var(--sub)}
+.genre-chip.sel{background:var(--accent);color:#fff;font-weight:700;box-shadow:0 4px 12px rgba(21,163,184,.28)}
+.genre-chip.sel svg{color:#fff}
+
+/* ----- 招待リンク（v2.4） ----- */
+.invite-link-row{display:flex;align-items:center;gap:8px;padding:10px 0;border-bottom:1px solid var(--line)}
+.invite-link-row:last-child{border-bottom:none}
+.invite-link-row .il-main{flex:1;display:flex;align-items:center;gap:8px;min-width:0}
+.invite-link-row .tag{margin-left:0;flex:0 0 auto}
+.invite-link-row input[type=text]{flex:1;min-width:0;font-size:12.5px;padding:8px 10px;color:var(--sub)}
+
+/* ----- 持ち物テンプレート（v2.4） ----- */
+.tpl-line{margin-top:10px}
+.tpl-line .memo{color:var(--sub);font-size:12px}
+
 /* ----- 保存状態・トースト ----- */
 .save-status{position:fixed;right:14px;bottom:calc(164px + env(safe-area-inset-bottom));z-index:40;font-size:12.5px;color:var(--sub);background:var(--surface);border:none;border-radius:999px;box-shadow:var(--shadow-sm);padding:6px 12px;display:flex;align-items:center;gap:8px}
 body.noauth .save-status{bottom:18px}

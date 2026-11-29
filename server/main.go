@@ -1,4 +1,4 @@
-// TabiLog サーバー v2.1
+// TabiLog サーバー v2.4
 // Go + SQLite 単一バイナリ。アカウント認証（JWT/bcrypt）、旅行の保存と共有（役割ベース権限）を提供する。
 // フロントエンドは ./web から静的配信し、/api/* を API として処理する（1プロセス構成）。
 package main
@@ -854,6 +854,186 @@ func (s *Server) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok"})
 }
 
+/* ---------- 招待リンクAPI ---------- */
+
+type inviteLinkOut struct {
+	Token     string `json:"token"`
+	URL       string `json:"url"`
+	Role      string `json:"role"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+func (s *Server) inviteURL(token string) string {
+	base := strings.TrimSuffix(s.publicBase, "/")
+	if base == "" {
+		return ""
+	}
+	return base + "/#join=" + token
+}
+
+func validInviteRole(role string) bool {
+	return role == "editor" || role == "viewer"
+}
+
+func (s *Server) handleCreateInviteLink(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	tripID := r.PathValue("id")
+	_, role, err := s.tripRole(tripID, uid)
+	if err == sql.ErrNoRows || role == "" {
+		writeErr(w, http.StatusNotFound, "旅行が見つかりません")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if !canManage(role) {
+		writeErr(w, http.StatusForbidden, "招待リンクを発行できるのはオーナーと管理者のみです")
+		return
+	}
+	var req struct {
+		Role string `json:"role"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "リクエストが不正です")
+		return
+	}
+	if req.Role == "" {
+		req.Role = "viewer"
+	}
+	if !validInviteRole(req.Role) {
+		writeErr(w, http.StatusBadRequest, "役割は編集者か閲覧者を指定してください")
+		return
+	}
+	token := randomID("inv_")
+	now := time.Now().Unix()
+	if _, err := s.db.Exec(`INSERT INTO invite_links(token, trip_id, role, created_by, created_at, revoked) VALUES(?,?,?,?,?,0)`,
+		token, tripID, req.Role, uid, now); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	writeJSON(w, http.StatusCreated, inviteLinkOut{Token: token, URL: s.inviteURL(token), Role: req.Role, CreatedAt: now})
+}
+
+func (s *Server) handleListInviteLinks(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	tripID := r.PathValue("id")
+	_, role, err := s.tripRole(tripID, uid)
+	if err == sql.ErrNoRows || role == "" {
+		writeErr(w, http.StatusNotFound, "旅行が見つかりません")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if !canManage(role) {
+		writeErr(w, http.StatusForbidden, "招待リンクを表示できるのはオーナーと管理者のみです")
+		return
+	}
+	rows, err := s.db.Query(`SELECT token, role, created_at FROM invite_links WHERE trip_id=? AND revoked=0 ORDER BY created_at DESC`, tripID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	defer rows.Close()
+	links := []inviteLinkOut{}
+	for rows.Next() {
+		var l inviteLinkOut
+		if err := rows.Scan(&l.Token, &l.Role, &l.CreatedAt); err == nil {
+			l.URL = s.inviteURL(l.Token)
+			links = append(links, l)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"links": links})
+}
+
+func (s *Server) handleRevokeInviteLink(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	tripID := r.PathValue("id")
+	token := r.PathValue("token")
+	_, role, err := s.tripRole(tripID, uid)
+	if err == sql.ErrNoRows || role == "" {
+		writeErr(w, http.StatusNotFound, "旅行が見つかりません")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if !canManage(role) {
+		writeErr(w, http.StatusForbidden, "招待リンクを失効できるのはオーナーと管理者のみです")
+		return
+	}
+	res, err := s.db.Exec(`UPDATE invite_links SET revoked=1 WHERE token=? AND trip_id=? AND revoked=0`, token, tripID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeErr(w, http.StatusNotFound, "招待リンクが見つかりません")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok"})
+}
+
+// loadInviteLink は有効な（未失効の）招待リンクを返す。なければ sql.ErrNoRows。
+func (s *Server) loadInviteLink(token string) (tripID, role string, err error) {
+	err = s.db.QueryRow(`SELECT trip_id, role FROM invite_links WHERE token=? AND revoked=0`, token).Scan(&tripID, &role)
+	return tripID, role, err
+}
+
+func (s *Server) handleGetInviteLink(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	token := r.PathValue("token")
+	tripID, linkRole, err := s.loadInviteLink(token)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "招待リンクが無効です")
+		return
+	}
+	t, err := s.loadTrip(tripID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "招待リンクが無効です")
+		return
+	}
+	_, myRole, _ := s.tripRole(tripID, uid)
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"trip": map[string]interface{}{
+			"id": t.ID, "name": t.Name, "destination": t.Destination, "start": t.Start, "end": t.End,
+		},
+		"role":          linkRole,
+		"alreadyMember": myRole != "",
+	})
+}
+
+func (s *Server) handleAcceptInviteLink(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	token := r.PathValue("token")
+	tripID, linkRole, err := s.loadInviteLink(token)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "招待リンクが無効です")
+		return
+	}
+	ownerID, myRole, err := s.tripRole(tripID, uid)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "招待リンクが無効です")
+		return
+	}
+	if myRole != "" {
+		/* 既にメンバー（オーナー含む）ならそのまま成功 */
+		writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok", "tripId": tripID, "alreadyMember": true})
+		return
+	}
+	if _, err := s.db.Exec(`INSERT INTO trip_members(trip_id, user_id, role, created_at) VALUES(?,?,?,?)
+		ON CONFLICT(trip_id, user_id) DO UPDATE SET role=excluded.role`,
+		tripID, uid, linkRole, time.Now().Unix()); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	_ = ownerID
+	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok", "tripId": tripID, "alreadyMember": false})
+}
+
 /* ---------- 起動 ---------- */
 
 func securityHeaders(next http.Handler) http.Handler {
@@ -920,6 +1100,15 @@ func main() {
 		PRIMARY KEY(trip_id, user_id)
 	);
 	CREATE INDEX IF NOT EXISTS idx_members_user ON trip_members(user_id);
+	CREATE TABLE IF NOT EXISTS invite_links(
+		token TEXT PRIMARY KEY,
+		trip_id TEXT NOT NULL,
+		role TEXT NOT NULL,
+		created_by TEXT NOT NULL,
+		created_at INTEGER NOT NULL,
+		revoked INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE INDEX IF NOT EXISTS idx_invite_trip ON invite_links(trip_id);
 	`
 	if _, err := db.Exec(schema); err != nil {
 		log.Fatal(err)
@@ -954,6 +1143,11 @@ func main() {
 	mux.HandleFunc("POST /api/trips/{id}/members", s.auth(s.handleAddMember))
 	mux.HandleFunc("PUT /api/trips/{id}/members/{userId}", s.auth(s.handleUpdateMember))
 	mux.HandleFunc("DELETE /api/trips/{id}/members/{userId}", s.auth(s.handleRemoveMember))
+	mux.HandleFunc("POST /api/trips/{id}/invite-links", s.auth(s.handleCreateInviteLink))
+	mux.HandleFunc("GET /api/trips/{id}/invite-links", s.auth(s.handleListInviteLinks))
+	mux.HandleFunc("DELETE /api/trips/{id}/invite-links/{token}", s.auth(s.handleRevokeInviteLink))
+	mux.HandleFunc("GET /api/invite-links/{token}", s.auth(s.handleGetInviteLink))
+	mux.HandleFunc("POST /api/invite-links/{token}/accept", s.auth(s.handleAcceptInviteLink))
 	mux.Handle("GET /", noCache(http.FileServer(http.Dir("web"))))
 
 	addr := envOr("LISTEN_ADDR", "127.0.0.1:18082")

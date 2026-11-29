@@ -1,11 +1,22 @@
 'use strict';
-/* TabiLog v2.3 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.4 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps API連携 / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
 const TRANSPORTS = ['電車', '車', 'バス', '飛行機', '徒歩', '自転車'];
 const CATEGORIES = ['交通費', '宿泊費', '食費', '施設・観光費', 'その他'];
 const WEEK = ['日', '月', '火', '水', '木', '金', '土'];
+/* 予定（stay）のジャンル。未設定の既存予定は「その他」扱い */
+const GENRES = [
+  { id: '観光', icon: 'camera' },
+  { id: '食事', icon: 'fork' },
+  { id: '宿泊', icon: 'bed' },
+  { id: '買い物', icon: 'bag' },
+  { id: '体験', icon: 'star' },
+  { id: 'その他', icon: 'pin' }
+];
+function genreOf(it) { return (it && GENRES.some(g => g.id === it.genre)) ? it.genre : 'その他'; }
+function genreIcon(it) { const g = GENRES.find(x => x.id === genreOf(it)); return g ? g.icon : 'pin'; }
 
 /* ---------- ユーティリティ ---------- */
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
@@ -42,6 +53,13 @@ const ICON_PATHS = {
   chevD: '<path d="m5.5 9.5 6.5 6.5 6.5-6.5"/>',
   x: '<path d="M6 6l12 12M18 6 6 18"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  camera: '<rect x="3" y="7" width="18" height="13" rx="2.5"/><circle cx="12" cy="13.5" r="3.6"/><path d="M8.5 7 10 4h4l1.5 3"/>',
+  fork: '<path d="M7 3v7a2 2 0 0 0 2 2v9"/><path d="M7 3v4M11 3v4"/><path d="M11 3v7a2 2 0 0 1-2 2"/><path d="M17.5 3c-1.8 1.6-2.6 4-2.6 6.4 0 1.7 1 2.6 2.6 2.6v9"/><path d="M17.5 3v9"/>',
+  bed: '<path d="M3 18v-7"/><path d="M3 14h18v4"/><path d="M3 16h18"/><path d="M6.5 11.5a1.8 1.8 0 1 0 0-.01"/><path d="M11 13.5h6.5a3.5 3.5 0 0 1 3.5 3.5"/>',
+  star: '<path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9Z"/>',
+  pin: '<path d="M12 21s-6.8-5.6-6.8-11A6.8 6.8 0 0 1 12 3.2 6.8 6.8 0 0 1 18.8 10c0 5.4-6.8 11-6.8 11Z"/><circle cx="12" cy="10" r="2.5"/>',
+  link: '<path d="M10.5 13.5a4.2 4.2 0 0 0 6 .4l3-3a4.24 4.24 0 1 0-6-6l-1.5 1.5"/><path d="M13.5 10.5a4.2 4.2 0 0 0-6-.4l-3 3a4.24 4.24 0 1 0 6 6l1.5-1.5"/>',
+  copy: '<rect x="9" y="9" width="11.5" height="11.5" rx="2"/><path d="M5.5 15H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v.5"/>',
   users: '<circle cx="9" cy="8.5" r="3.5"/><path d="M3.5 20c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5"/><path d="M16 5.4a3.5 3.5 0 0 1 0 6.2"/><path d="M17.8 15.4c1.6.8 2.5 2.3 2.8 4.6"/>'
 };
 function icon(name, size) {
@@ -358,6 +376,95 @@ function tripCostByCategory(trip) {
   return m;
 }
 
+/* ---------- 割り勘・精算 ---------- */
+/* 支払った人の候補：自分のニックネーム＋メンバー名＋既に使われている名前 */
+function payerCandidates(t) {
+  const names = [];
+  const push = n => { n = String(n || '').trim(); if (n && names.indexOf(n) < 0) names.push(n); };
+  if (account) push(account.nickname);
+  (membersCache[t.id] || []).forEach(m => push(m.nickname));
+  t.data.expenses.forEach(e => push(e.payer));
+  t.data.items.forEach(i => push(i.payer));
+  return names;
+}
+/* 精算の計算。割り勘対象（split===true）のうち payer 未設定のものは含めず件数と金額だけ返す */
+function calcSettlement(t) {
+  const entries = [];
+  t.data.expenses.forEach(e => { if (e.split) entries.push({ payer: String(e.payer || '').trim(), amount: Number(e.amount) || 0 }); });
+  t.data.items.forEach(i => { if (i.split) entries.push({ payer: String(i.payer || '').trim(), amount: Number(i.cost) || 0 }); });
+  const targets = entries.filter(e => e.amount > 0);
+  const noPayer = targets.filter(e => !e.payer);
+  const withPayer = targets.filter(e => e.payer);
+  const total = withPayer.reduce((s, e) => s + e.amount, 0);
+  /* 参加者：payer として登場した名前＋メンバー（読み込み済みの場合） */
+  const people = [];
+  const pushP = n => { if (n && people.indexOf(n) < 0) people.push(n); };
+  withPayer.forEach(e => pushP(e.payer));
+  (membersCache[t.id] || []).forEach(m => pushP(String(m.nickname || '').trim()));
+  const result = { total, noPayerCount: noPayer.length, noPayerAmount: noPayer.reduce((s, e) => s + e.amount, 0), people, perPerson: 0, transfers: [] };
+  if (!total || people.length < 2) return result;
+  const paid = {};
+  people.forEach(p => { paid[p] = 0; });
+  withPayer.forEach(e => { paid[e.payer] += e.amount; });
+  const share = total / people.length;
+  result.perPerson = Math.round(share);
+  /* net>0 は受け取る人、net<0 は払う人。円単位に丸め、端数は最大の債務で吸収する */
+  const balances = people.map(p => ({ name: p, net: Math.round(paid[p] - share) }));
+  const sumNet = balances.reduce((s, b) => s + b.net, 0);
+  if (sumNet !== 0) {
+    let target = balances[0];
+    balances.forEach(b => { if (Math.abs(b.net) > Math.abs(target.net)) target = b; });
+    target.net -= sumNet;
+  }
+  const debtors = balances.filter(b => b.net < 0).map(b => ({ name: b.name, amt: -b.net })).sort((a, b) => b.amt - a.amt);
+  const creditors = balances.filter(b => b.net > 0).map(b => ({ name: b.name, amt: b.net })).sort((a, b) => b.amt - a.amt);
+  let di = 0, ci = 0;
+  while (di < debtors.length && ci < creditors.length) {
+    const pay = Math.min(debtors[di].amt, creditors[ci].amt);
+    if (pay > 0) result.transfers.push({ from: debtors[di].name, to: creditors[ci].name, amount: pay });
+    debtors[di].amt -= pay; creditors[ci].amt -= pay;
+    if (debtors[di].amt <= 0) di++;
+    if (creditors[ci].amt <= 0) ci++;
+  }
+  return result;
+}
+function settlementHtml(t) {
+  const s = calcSettlement(t);
+  let h = '<div class="divider" style="margin-top:14px"><h2 class="sec" style="margin-top:0">精算（割り勘）</h2>';
+  if (!s.total) {
+    h += '<div class="trip-meta">割り勘対象の費用がありません。費用や予定の費用で「割り勘する」を選ぶと、ここに精算結果が表示されます。</div>';
+  } else if (s.people.length < 2) {
+    h += '<div class="trip-meta">割り勘の合計は ' + yen(s.total) + ' です。参加者が2人以上になると精算結果が表示されます（支払った人に名前を入れてください）。</div>';
+  } else {
+    h += '<div class="kv"><span class="k">割り勘の合計</span><span class="v">' + yen(s.total) + '</span></div>' +
+      '<div class="kv"><span class="k">1人あたり</span><span class="v">約 ' + yen(s.perPerson) + '（' + s.people.length + '人）</span></div>';
+    if (s.transfers.length) {
+      h += s.transfers.map(tr => '<div class="kv"><span class="k">' + esc(tr.from) + ' → ' + esc(tr.to) + '</span><span class="v">' + yen(tr.amount) + '</span></div>').join('');
+    } else {
+      h += '<div class="trip-meta">全員の負担がそろっているため、精算は不要です。</div>';
+    }
+  }
+  if (s.noPayerCount) {
+    h += '<div class="progress-note" style="margin-bottom:0">支払った人が未設定の割り勘対象（' + s.noPayerCount + '件・' + yen(s.noPayerAmount) + '）は精算に含まれていません。</div>';
+  }
+  return h + '</div>';
+}
+/* メンバー一覧が未取得なら静かに読み込み、取得できたら詳細を再描画する（精算・候補用） */
+const membersLoading = {};
+async function ensureMembers(t) {
+  if (membersCache[t.id] || membersLoading[t.id] || !authToken) return;
+  membersLoading[t.id] = true;
+  try {
+    const res = await apiFetch('/api/trips/' + encodeURIComponent(t.id) + '/members');
+    if (res.ok) {
+      const body = await res.json();
+      membersCache[t.id] = body.members || [];
+      if (state.tripId === t.id && state.tab === 'trips' && account) renderTripDetail();
+    }
+  } catch (e) { /* ignore */ }
+  delete membersLoading[t.id];
+}
+
 /* ---------- 画面遷移 ---------- */
 document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => {
   if (!account) return;
@@ -413,7 +520,9 @@ function tripCardHtml(t, extra) {
     '<div class="trip-meta">' +
     (t.start ? fmtDate(t.start) + ' 〜 ' + fmtDate(t.end) + (days ? '（' + days + '日間）' : '') : '日程未設定') +
     '<br>費用 <span class="cost">' + yen(total) + '</span>' + (t.budget ? ' / 予算 ' + yen(t.budget) : '') + '</div>' +
-    (extra || '') + '</div></div>';
+    (extra || '') +
+    (canEditTrip(t) ? '<div class="seg-btns" style="margin-top:10px"><button class="btn ghost small" onclick="event.stopPropagation();openDuplicateModal(\'' + t.id + '\')">' + icon('copy', 15) + ' 複製</button></div>' : '') +
+    '</div></div>';
 }
 function renderHome() {
   const today = todayStr();
@@ -423,7 +532,7 @@ function renderHome() {
   if (!trips.length) {
     h += '<div class="page-title">旅行の計画を立てる</div>' +
       '<p class="page-sub">行き先と日程を決めるところから始まります。予定と移動を並べると、時刻は自動で計算されます。</p>' +
-      '<div class="empty" style="padding-top:6px">まだ旅行がありません。<br><button class="btn" onclick="openTripEditor(null)">最初の旅行を作成</button></div>';
+      '<div class="empty" style="padding-top:6px">まだ旅行がありません。<br><button class="btn" onclick="openTripEditor(null)">最初の旅行を作成</button><br><button class="btn ghost" style="margin-top:10px" onclick="createSampleTrip(this)">サンプルで試す</button></div>';
     view.innerHTML = h;
     return;
   }
@@ -446,11 +555,67 @@ function renderTrips() {
   });
   let h = '<div class="page-title">旅行</div>';
   if (!list.length) {
-    h += '<div class="empty">旅行はまだありません。<br><button class="btn" onclick="openTripEditor(null)">旅行を作成</button></div>';
+    h += '<div class="empty">旅行はまだありません。<br><button class="btn" onclick="openTripEditor(null)">旅行を作成</button><br><button class="btn ghost" style="margin-top:10px" onclick="createSampleTrip(this)">サンプルで試す</button></div>';
   } else {
     list.forEach(t => { h += tripCardHtml(t); });
   }
   view.innerHTML = h;
+}
+/* ---------- サンプル旅行 ---------- */
+async function createSampleTrip(btn) {
+  if (btn) btn.disabled = true;
+  /* 直近の土曜日から1泊2日 */
+  const now = new Date();
+  const add = (6 - now.getDay() + 7) % 7 || 7;
+  const d1 = toStr(new Date(now.getFullYear(), now.getMonth(), now.getDate() + add));
+  const d2 = addDays(d1, 1);
+  const mk = (date, o) => Object.assign({ id: uid(), tripId: '', date }, o);
+  const items = [
+    mk(d1, { kind: 'move', transport: '電車', title: '小田原 → 箱根湯本（登山電車）', startMin: 9 * 60 + 30, travelMin: 15, cost: 310, category: '交通費', memo: '小田原まではロマンスカーが便利', payer: '', split: false }),
+    mk(d1, { kind: 'stay', genre: '観光', title: '箱根湯本駅前を散策', stayMin: 45, cost: 0, category: '施設・観光費', memo: '温泉まんじゅうの試食あり', payer: '', split: false }),
+    mk(d1, { kind: 'stay', genre: '食事', title: '湯葉丼の店で昼食', stayMin: 60, cost: 1800, category: '食費', memo: '人気店のため早めの入店がおすすめ', payer: '', split: true }),
+    mk(d1, { kind: 'move', transport: 'バス', title: '箱根湯本 → 箱根神社入口', travelMin: 25, cost: 960, category: '交通費', memo: '箱根フリーパスが使える', payer: '', split: false }),
+    mk(d1, { kind: 'stay', genre: '観光', title: '箱根神社・芦ノ湖', stayMin: 90, cost: 0, category: '施設・観光費', memo: '平和の鳥居で写真撮影', payer: '', split: false }),
+    mk(d1, { kind: 'move', transport: 'バス', title: '箱根神社入口 → 宿', travelMin: 20, cost: 500, category: '交通費', memo: '', payer: '', split: false }),
+    mk(d1, { kind: 'stay', genre: '宿泊', title: '旅館にチェックイン・温泉', stayMin: 120, cost: 0, category: '宿泊費', memo: '夕食は18:30から', payer: '', split: false }),
+    mk(d2, { kind: 'stay', genre: '食事', title: '旅館で朝食', startMin: 7 * 60 + 30, stayMin: 45, cost: 0, category: '食費', memo: 'チェックアウトは10:00', payer: '', split: false }),
+    mk(d2, { kind: 'move', transport: 'バス', title: '宿 → 大涌谷', startMin: 9 * 60, travelMin: 40, cost: 800, category: '交通費', memo: '', payer: '', split: false }),
+    mk(d2, { kind: 'stay', genre: '観光', title: '大涌谷', stayMin: 75, cost: 500, category: '施設・観光費', memo: '名物の黒たまご', payer: '', split: true }),
+    mk(d2, { kind: 'move', transport: '電車', title: '大涌谷 → 桃源台（ロープウェイ）', travelMin: 30, cost: 0, category: '交通費', memo: 'フリーパスに含まれる', payer: '', split: false }),
+    mk(d2, { kind: 'stay', genre: '体験', title: '芦ノ湖 海賊船', stayMin: 40, cost: 1200, category: '施設・観光費', memo: '桃源台港から乗船', payer: '', split: true }),
+    mk(d2, { kind: 'stay', genre: '買い物', title: '箱根湯本でお土産', stayMin: 45, cost: 3000, category: 'その他', memo: '寄木細工と温泉まんじゅう', payer: '', split: false }),
+    mk(d2, { kind: 'move', transport: '電車', title: '箱根湯本 → 小田原（帰路）', startMin: 16 * 60, travelMin: 15, cost: 310, category: '交通費', memo: '', payer: '', split: false })
+  ];
+  const payload = {
+    name: '箱根 1泊2日（サンプル）', destination: '箱根', start: d1, end: d2, budget: 45000,
+    memo: 'サンプルの旅行です。自由に編集・削除できます。',
+    data: {
+      cover: 'onsen',
+      items,
+      expenses: [
+        { id: uid(), tripId: '', date: d1, title: '宿泊費（1泊2食付き）', amount: 22000, category: '宿泊費', payer: '', split: true },
+        { id: uid(), tripId: '', date: d1, title: '箱根フリーパス', amount: 5000, category: '交通費', payer: '', split: true }
+      ],
+      packing: ['着替え', '下着・靴下', 'タオル', '歯ブラシ', 'スマホ充電器', 'モバイルバッテリー', '折りたたみ傘', '常備薬', 'カメラ'].map(n => ({ id: uid(), tripId: '', name: n, memo: '', category: '', checked: false })),
+      accommodations: [
+        { id: uid(), tripId: '', name: '箱根湯本の旅館（サンプル）', address: '神奈川県足柄下郡箱根町湯本', checkInDate: d1, checkInTime: '15:00', lastCheckInTime: '18:00', checkOutDate: d2, checkOutTime: '10:00', room: '', memo: '夕食18:30／朝食7:30' }
+      ]
+    }
+  };
+  try {
+    const res = await apiFetch('/api/trips', { method: 'POST', body: JSON.stringify(payload) });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) { showToast(body.error || 'サンプルを作成できませんでした', true); if (btn) btn.disabled = false; return; }
+    const nt = normalizeTrip(body);
+    ['items', 'expenses', 'packing', 'accommodations'].forEach(k => nt.data[k].forEach(x => { x.tripId = nt.id; }));
+    trips.push(nt);
+    lastPushed[nt.id] = JSON.stringify(buildTripPayload(nt));
+    openTrip(nt.id);
+    showToast('サンプル旅行を作成しました');
+  } catch (e) {
+    showToast('サーバーに接続できませんでした', true);
+    if (btn) btn.disabled = false;
+  }
 }
 function openTrip(id) {
   state.tab = 'trips'; state.tripId = id; state.showMap = false;
@@ -498,7 +663,9 @@ function renderTripDetail() {
       (total > t.budget ? '<div style="margin-top:8px"><span class="tag">予算を超過しています</span></div>' : '');
   }
   Object.keys(byCat).sort().forEach(c => { if (byCat[c]) h += '<div class="kv"><span class="k">' + esc(c) + '</span><span class="v">' + yen(byCat[c]) + '</span></div>'; });
+  h += settlementHtml(t);
   h += '</div>';
+  ensureMembers(t);
 
   const accoms = t.data.accommodations;
   h += '<div class="card"><h2 class="sec" style="margin-top:0">宿泊施設</h2>';
@@ -538,13 +705,13 @@ function renderTripDetail() {
         '<div class="tl-rail move"><i></i></div>' +
         '<div class="tl-body move" onclick="openItemEditor(\'' + it.id + '\')"><div class="tl-title">移動 ・ ' + esc(it.transport || '電車') +
         (it.startMin != null ? '<span class="tag">固定</span>' : '') + (it.durAuto ? '<span class="tag">自動取得</span>' : '') + '</div>' +
-        '<div class="tl-sub">' + (it.title ? esc(it.title) + ' ／ ' : '') + '所要 ' + (it.travelMin || 0) + '分' + (it.distanceKm ? ' ／ 約' + it.distanceKm + 'km' : '') + (it.cost ? ' ／ ' + yen(it.cost) : '') + (it.flightNo ? ' ／ ' + esc(it.flightNo) : '') + '</div>' +
+        '<div class="tl-sub">' + (it.title ? esc(it.title) + ' ／ ' : '') + '所要 ' + (it.travelMin || 0) + '分' + (it.distanceKm ? ' ／ 約' + it.distanceKm + 'km' : '') + (it.cost ? ' ／ ' + yen(it.cost) : '') + (it.cost && it.payer ? '（' + esc(it.payer) + '払い）' : '') + (it.flightNo ? ' ／ ' + esc(it.flightNo) : '') + '</div>' +
         (it.memo || it.flightInfo ? '<div class="tl-memo">' + esc(it.flightInfo || it.memo) + '</div>' : '') + tools + '</div></div>';
     } else {
       h += '<div class="tl-item"><div class="tl-time"><div class="arr">' + fmtMin(it._start) + '</div><div>' + fmtMin(it._end) + '</div></div>' +
         '<div class="tl-rail"><i></i></div>' +
-        '<div class="tl-body" onclick="openItemEditor(\'' + it.id + '\')"><div class="tl-title">' + esc(it.title || '予定') + (it.startMin != null ? '<span class="tag">固定</span>' : '') + '</div>' +
-        '<div class="tl-sub">滞在 ' + (it.stayMin || 0) + '分' + (it.cost ? ' ／ ' + yen(it.cost) : '') + '</div>' +
+        '<div class="tl-body" onclick="openItemEditor(\'' + it.id + '\')"><div class="tl-title"><span class="genre-ico">' + icon(genreIcon(it), 16) + '</span>' + esc(it.title || '予定') + (it.startMin != null ? '<span class="tag">固定</span>' : '') + '</div>' +
+        '<div class="tl-sub">' + genreOf(it) + ' ／ 滞在 ' + (it.stayMin || 0) + '分' + (it.cost ? ' ／ ' + yen(it.cost) : '') + (it.cost && it.payer ? '（' + esc(it.payer) + '払い）' : '') + '</div>' +
         (it.memo ? '<div class="tl-memo">' + esc(it.memo) + '</div>' : '') + tools + '</div></div>';
     }
   });
@@ -555,7 +722,7 @@ function renderTripDetail() {
   h += '<h2 class="sec">' + fmtDate(state.day) + 'の費用（予定以外）</h2>';
   if (!exps.length) h += '<div class="progress-note">宿泊費など、予定に紐づかない費用はこちらに登録できます。</div>';
   exps.forEach(e => {
-    h += '<div class="pack-item"><div class="nm">' + esc(e.title || e.category) + ' <span class="memo">' + esc(e.category) + '</span></div><span class="cost">' + yen(e.amount) + '</span>' + (editable ? '<button class="icon-btn" aria-label="削除" onclick="askDeleteExpense(\'' + e.id + '\')">' + icon('x', 18) + '</button>' : '') + '</div>';
+    h += '<div class="pack-item"><div class="nm"' + (editable ? ' onclick="openExpenseEditor(\'' + e.id + '\')" style="cursor:pointer"' : '') + '>' + esc(e.title || e.category) + ' <span class="memo">' + esc(e.category) + (e.payer ? ' ・ ' + esc(e.payer) + '払い' : '') + (e.split ? ' ・ 割り勘' : '') + '</span></div><span class="cost">' + yen(e.amount) + '</span>' + (editable ? '<button class="icon-btn" aria-label="削除" onclick="askDeleteExpense(\'' + e.id + '\')">' + icon('x', 18) + '</button>' : '') + '</div>';
   });
   if (editable) h += '<button class="textlink" onclick="openExpenseEditor()">費用を追加</button>';
 
@@ -567,6 +734,7 @@ function otherSectionHtml(t, editable) {
   const items = state.day ? computeDay(t, state.day) : [];
   const places = items.filter(i => i.kind === 'stay' && i.title).map(i => i.title);
   let links = '';
+  if (editable) links += '<button class="textlink" onclick="openDuplicateModal(\'' + t.id + '\')"><span>この旅行を複製</span><span class="arr">' + icon('chevR', 18) + '</span></button>';
   links += '<button class="textlink" onclick="openShareModal(\'' + t.id + '\')"><span>共有</span><span class="arr">' + icon('chevR', 18) + '</span></button>';
   links += '<button class="textlink" onclick="openPrintView(\'' + t.id + '\')"><span>計画表（印刷用）を開く</span><span class="arr">' + icon('chevR', 18) + '</span></button>';
   if (hasGmapsKey() && state.day) links += '<button class="textlink" onclick="toggleDayMap()"><span>地図を' + (state.showMap ? '隠す' : '表示') + '</span><span class="arr">' + icon('chevR', 18) + '</span></button>';
@@ -689,6 +857,68 @@ function askDeleteTrip(id) {
   });
 }
 
+/* ---------- 旅行の複製 ---------- */
+function openDuplicateModal(id) {
+  const t = getTrip(id); if (!t) return;
+  if (!guardEdit(t)) return;
+  const hasDates = !!(t.start && t.end);
+  openModal(modalHead('旅行を複製') +
+    '<div class="form-err" id="err-dup"></div>' +
+    '<label class="f">新しいタイトル<span class="req">*</span></label><input type="text" id="dup-name" value="' + esc((t.name || '無題の旅行') + ' のコピー') + '">' +
+    '<div class="ferr" id="err-dupname"></div>' +
+    '<label class="f">日程</label>' +
+    '<label class="checkline" style="margin-top:6px"><input type="radio" name="dup-mode" value="same" checked><span>同じ日程で複製する' + (hasDates ? '（' + fmtDate(t.start) + ' 〜 ' + fmtDate(t.end) + '）' : '（日程未設定）') + '</span></label>' +
+    '<label class="checkline"><input type="radio" name="dup-mode" value="shift"' + (hasDates ? '' : ' disabled') + '><span>開始日を指定してずらす</span></label>' +
+    '<label class="f">新しい開始日</label><input type="date" id="dup-start" value="' + esc(t.start || '') + '"' + (hasDates ? '' : ' disabled') + '>' +
+    '<div class="progress-note">予定・費用・持ち物・宿泊・カバーをコピーします。共有メンバーはコピーされません。</div>' +
+    '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" id="dup-btn" onclick="doDuplicate(\'' + t.id + '\')">複製する</button></div>');
+}
+async function doDuplicate(id) {
+  const t = getTrip(id); if (!t) return;
+  const name = val('dup-name');
+  setErr('err-dupname', ''); setFormErr('err-dup', '');
+  if (!name) { setErr('err-dupname', 'タイトルを入力してください'); return; }
+  const modeEl = document.querySelector('input[name="dup-mode"]:checked');
+  const mode = modeEl ? modeEl.value : 'same';
+  let shift = 0;
+  let newStart = t.start, newEnd = t.end;
+  if (mode === 'shift') {
+    const ns = val('dup-start');
+    if (!ns) { setFormErr('err-dup', '新しい開始日を指定してください'); return; }
+    shift = diffDays(t.start, ns);
+    newStart = ns;
+    newEnd = addDays(t.end, shift);
+  }
+  const shiftDate = d => (d && shift) ? addDays(d, shift) : d;
+  const data = {
+    items: t.data.items.map(i => Object.assign({}, i, { id: uid(), tripId: '', date: shiftDate(i.date) })),
+    expenses: t.data.expenses.map(e => Object.assign({}, e, { id: uid(), tripId: '', date: shiftDate(e.date) })),
+    packing: t.data.packing.map(p => Object.assign({}, p, { id: uid(), tripId: '', checked: false })),
+    accommodations: t.data.accommodations.map(a => Object.assign({}, a, { id: uid(), tripId: '', checkInDate: shiftDate(a.checkInDate), checkOutDate: shiftDate(a.checkOutDate) }))
+  };
+  if (t.cover && COVER_THEMES.some(x => x.id === t.cover)) data.cover = t.cover;
+  const payload = { name, destination: t.destination || '', start: newStart || '', end: newEnd || '', budget: t.budget || 0, memo: t.memo || '', data };
+  const btn = document.getElementById('dup-btn');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiFetch('/api/trips', { method: 'POST', body: JSON.stringify(payload) });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) { setFormErr('err-dup', body.error || '複製できませんでした'); if (btn) btn.disabled = false; return; }
+    const nt = normalizeTrip(body);
+    /* コピーした各要素の tripId を新しい旅行にそろえる */
+    ['items', 'expenses', 'packing', 'accommodations'].forEach(k => nt.data[k].forEach(x => { x.tripId = nt.id; }));
+    trips.push(nt);
+    lastPushed[nt.id] = JSON.stringify(buildTripPayload(nt));
+    save();
+    closeModal();
+    openTrip(nt.id);
+    showToast('旅行を複製しました');
+  } catch (e) {
+    setFormErr('err-dup', 'サーバーに接続できませんでした。通信環境を確認してください');
+    if (btn) btn.disabled = false;
+  }
+}
+
 /* ---------- 予定・移動の編集 ---------- */
 function openItemEditor(id, kind) {
   const t = getTrip(state.tripId);
@@ -701,7 +931,10 @@ function openItemEditor(id, kind) {
   const trOpts = TRANSPORTS.map(c => '<option value="' + c + '"' + ((it ? it.transport : '電車') === c ? ' selected' : '') + '>' + c + '</option>').join('');
   let fields = '';
   if (k === 'stay') {
-    fields = '<label class="f">場所・やること<span class="req">*</span></label><input type="text" id="f-title" value="' + esc(dv('f-title', it ? it.title : '')) + '" placeholder="例：清水寺">' +
+    const curGenre = it ? genreOf(it) : draftVal(dkey, 'f-genre', '観光');
+    fields = '<label class="f">ジャンル</label><input type="hidden" id="f-genre" value="' + esc(curGenre) + '">' +
+      '<div class="genre-picker">' + GENRES.map(g => '<button type="button" class="genre-chip" data-genre="' + g.id + '" onclick="pickGenre(this)">' + icon(g.icon, 17) + '<span>' + g.id + '</span></button>').join('') + '</div>' +
+      '<label class="f">場所・やること<span class="req">*</span></label><input type="text" id="f-title" value="' + esc(dv('f-title', it ? it.title : '')) + '" placeholder="例：清水寺">' +
       '<div class="ferr" id="err-title"></div>' +
       '<div class="row2"><div><label class="f">開始時刻 <span class="hint">空欄で自動計算</span></label><input type="time" id="f-start" value="' + (it && it.startMin != null ? minToTime(it.startMin) : dv('f-start', '')) + '"></div>' +
       '<div><label class="f">滞在時間（分）</label><input type="number" id="f-dur" min="0" inputmode="numeric" value="' + dv('f-dur', it ? (it.stayMin || 0) : 60) + '"></div></div>' +
@@ -725,12 +958,26 @@ function openItemEditor(id, kind) {
     '<div class="form-err" id="err-item"></div>' + fields +
     '<div class="row2"><div><label class="f">費用（円）</label><input type="number" id="f-cost" min="0" inputmode="numeric" value="' + dv('f-cost', it ? (it.cost || 0) : 0) + '"></div>' +
     '<div><label class="f">費目</label><select id="f-cat">' + catOpts + '</select></div></div>' +
+    '<label class="f">支払った人（任意）</label><input type="text" id="f-payer" list="payer-list" value="' + esc(dv('f-payer', it ? (it.payer || '') : '')) + '" placeholder="例：' + esc(account ? account.nickname : '名前') + '">' +
+    '<datalist id="payer-list">' + payerCandidates(t).map(n => '<option value="' + esc(n) + '">').join('') + '</datalist>' +
+    '<label class="checkline"><input type="checkbox" id="f-split"' + (it && it.split ? ' checked' : '') + '><span>この費用を割り勘する</span></label>' +
     '<label class="f">メモ</label><textarea id="f-memo" placeholder="予約情報など">' + esc(dv('f-memo', it ? it.memo : '')) + '</textarea>' +
     '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" onclick="saveItem(\'' + (id || '') + '\',\'' + k + '\')">保存</button></div>' +
     (it ? '<button class="btn danger-text block" onclick="askDeleteItem(\'' + it.id + '\')">この項目を削除</button>' : ''),
-    () => { if (!it) captureDraft(dkey, ['f-title', 'f-start', 'f-dur', 'f-cost', 'f-cat', 'f-memo']); });
+    () => { if (!it) captureDraft(dkey, ['f-title', 'f-start', 'f-dur', 'f-cost', 'f-cat', 'f-memo', 'f-genre', 'f-payer']); });
   if (!it && !drafts[dkey]) { const s = document.getElementById('f-cat'); if (s && !draftVal(dkey, 'f-cat', '')) s.value = (k === 'move') ? '交通費' : '施設・観光費'; }
+  markGenreChips();
   toggleFlightFields();
+}
+function markGenreChips() {
+  const cur = document.getElementById('f-genre');
+  if (!cur) return;
+  document.querySelectorAll('.genre-chip[data-genre]').forEach(b => b.classList.toggle('sel', b.getAttribute('data-genre') === cur.value));
+}
+function pickGenre(btn) {
+  const cur = document.getElementById('f-genre');
+  if (cur) cur.value = btn.getAttribute('data-genre') || 'その他';
+  markGenreChips();
 }
 function saveItem(id, kind) {
   const t = getTrip(state.tripId); if (!t) return;
@@ -741,11 +988,13 @@ function saveItem(id, kind) {
   if (costRaw && !/^\d+$/.test(costRaw)) { setFormErr('err-item', '費用は数字で入力してください'); return; }
   const durRaw = val('f-dur');
   if (durRaw && !/^\d+$/.test(durRaw)) { setFormErr('err-item', '時間は数字（分）で入力してください'); return; }
+  const splitEl = document.getElementById('f-split');
   const data = {
     kind, title, startMin: timeToMin(val('f-start')),
-    cost: costRaw ? parseInt(costRaw, 10) : 0, category: val('f-cat') || 'その他', memo: val('f-memo')
+    cost: costRaw ? parseInt(costRaw, 10) : 0, category: val('f-cat') || 'その他', memo: val('f-memo'),
+    payer: val('f-payer'), split: !!(splitEl && splitEl.checked)
   };
-  if (kind === 'stay') data.stayMin = durRaw ? parseInt(durRaw, 10) : 0;
+  if (kind === 'stay') { data.stayMin = durRaw ? parseInt(durRaw, 10) : 0; data.genre = val('f-genre') || 'その他'; }
   else {
     data.travelMin = durRaw ? parseInt(durRaw, 10) : 0; data.transport = val('f-transport') || '電車';
     if (data.transport === '飛行機') { data.flightNo = val('f-flightno'); data.flightInfo = editingFlightInfo || ''; }
@@ -778,28 +1027,36 @@ function askDeleteItem(id) {
 }
 
 /* ---------- 費用（予定以外） ---------- */
-function openExpenseEditor() {
+function openExpenseEditor(id) {
   const t = getTrip(state.tripId);
   if (!guardEdit(t)) return;
+  const e = id ? t.data.expenses.find(x => x.id === id) : null;
   const dkey = 'expense-new';
-  const catOpts = CATEGORIES.map(c => '<option value="' + c + '"' + (draftVal(dkey, 'f-cat', '宿泊費') === c ? ' selected' : '') + '>' + c + '</option>').join('');
-  openModal(modalHead('費用を追加（' + fmtDate(state.day) + '）') +
-    '<label class="f">内容<span class="req">*</span></label><input type="text" id="f-title" value="' + esc(draftVal(dkey, 'f-title', '')) + '" placeholder="例：ホテル代">' +
+  const dv = (fid, fallback) => e ? fallback : draftVal(dkey, fid, fallback);
+  const catOpts = CATEGORIES.map(c => '<option value="' + c + '"' + (dv('f-cat', e ? e.category : '宿泊費') === c ? ' selected' : '') + '>' + c + '</option>').join('');
+  openModal(modalHead((e ? '費用を編集' : '費用を追加') + '（' + fmtDate(state.day) + '）') +
+    '<label class="f">内容<span class="req">*</span></label><input type="text" id="f-title" value="' + esc(dv('f-title', e ? e.title : '')) + '" placeholder="例：ホテル代">' +
     '<div class="ferr" id="err-title"></div>' +
-    '<div class="row2"><div><label class="f">金額（円）</label><input type="number" id="f-amount" min="0" inputmode="numeric" value="' + esc(draftVal(dkey, 'f-amount', '0')) + '"></div>' +
+    '<div class="row2"><div><label class="f">金額（円）</label><input type="number" id="f-amount" min="0" inputmode="numeric" value="' + esc(dv('f-amount', e ? e.amount : '0')) + '"></div>' +
     '<div><label class="f">費目</label><select id="f-cat">' + catOpts + '</select></div></div>' +
     '<div class="ferr" id="err-amount"></div>' +
-    '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" onclick="saveExpense()">保存</button></div>',
-    () => captureDraft(dkey, ['f-title', 'f-amount', 'f-cat']));
+    '<label class="f">支払った人（任意）</label><input type="text" id="f-payer" list="payer-list" value="' + esc(dv('f-payer', e ? (e.payer || '') : '')) + '" placeholder="例：' + esc(account ? account.nickname : '名前') + '">' +
+    '<datalist id="payer-list">' + payerCandidates(t).map(n => '<option value="' + esc(n) + '">').join('') + '</datalist>' +
+    '<label class="checkline"><input type="checkbox" id="f-split"' + (e ? (e.split ? ' checked' : '') : ' checked') + '><span>この費用を割り勘する</span></label>' +
+    '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" onclick="saveExpense(\'' + (id || '') + '\')">保存</button></div>',
+    () => { if (!e) captureDraft(dkey, ['f-title', 'f-amount', 'f-cat', 'f-payer']); });
 }
-function saveExpense() {
+function saveExpense(id) {
   const t = getTrip(state.tripId); if (!t) return;
   const title = val('f-title');
   setErr('err-title', ''); setErr('err-amount', '');
   if (!title) { setErr('err-title', '内容を入力してください'); return; }
   const amtRaw = val('f-amount');
   if (amtRaw && !/^\d+$/.test(amtRaw)) { setErr('err-amount', '金額は数字で入力してください'); return; }
-  t.data.expenses.push({ id: uid(), tripId: t.id, date: state.day, title, amount: amtRaw ? parseInt(amtRaw, 10) : 0, category: val('f-cat') || 'その他' });
+  const splitEl = document.getElementById('f-split');
+  const data = { title, amount: amtRaw ? parseInt(amtRaw, 10) : 0, category: val('f-cat') || 'その他', payer: val('f-payer'), split: !!(splitEl && splitEl.checked) };
+  if (id) Object.assign(t.data.expenses.find(x => x.id === id), data);
+  else t.data.expenses.push(Object.assign({ id: uid(), tripId: t.id, date: state.day }, data));
   t.updatedAt = Date.now();
   clearDraft('expense-new');
   save(); closeModal(); renderTripDetail();
@@ -872,9 +1129,39 @@ function askDeleteAccom(id) {
 }
 
 /* ---------- 持ち物 ---------- */
+const PACK_TEMPLATES = [
+  { id: 'basic', label: '基本', items: [
+    { name: '着替え', category: '衣類' }, { name: '下着・靴下', category: '衣類' }, { name: 'パジャマ', category: '衣類' },
+    { name: '歯ブラシ・歯みがき粉', category: '洗面' }, { name: 'タオル', category: '洗面' }, { name: 'スマホ充電器', category: 'ガジェット' },
+    { name: 'モバイルバッテリー', category: 'ガジェット' }, { name: '財布', category: '貴重品' }, { name: '常備薬', category: '健康' },
+    { name: '折りたたみ傘', category: '日用品' }
+  ] },
+  { id: 'umi', label: '海', items: [
+    { name: '水着', category: '衣類' }, { name: 'ラッシュガード', category: '衣類' }, { name: 'ビーチタオル', category: '日用品' },
+    { name: '日焼け止め', category: '日用品' }, { name: 'サングラス', category: '日用品' }, { name: '帽子', category: '衣類' },
+    { name: 'サンダル', category: '衣類' }, { name: '防水スマホケース', category: 'ガジェット' }, { name: '浮き輪・シュノーケル', category: '遊び' }
+  ] },
+  { id: 'yama', label: '山・キャンプ', items: [
+    { name: '登山靴・歩きやすい靴', category: '装備' }, { name: 'リュック', category: '装備' }, { name: '雨具（レインウェア）', category: '装備' },
+    { name: '防寒着', category: '衣類' }, { name: '帽子・手袋', category: '衣類' }, { name: 'ヘッドライト・懐中電灯', category: '装備' },
+    { name: '水筒', category: '日用品' }, { name: '虫よけスプレー', category: '健康' }, { name: '絆創膏・常備薬', category: '健康' },
+    { name: 'タオル', category: '洗面' }
+  ] },
+  { id: 'kaigai', label: '海外', items: [
+    { name: 'パスポート', category: '貴重品' }, { name: '航空券（eチケット）', category: '貴重品' }, { name: 'クレジットカード', category: '貴重品' },
+    { name: '現地通貨・現金', category: '貴重品' }, { name: '変換プラグ', category: 'ガジェット' }, { name: 'スマホ充電器', category: 'ガジェット' },
+    { name: '着替え', category: '衣類' }, { name: '歯ブラシ・洗面用具', category: '洗面' }, { name: '常備薬', category: '健康' },
+    { name: '海外旅行保険の控え', category: '書類' }
+  ] },
+  { id: 'fuyu', label: '冬の旅行', items: [
+    { name: '厚手のコート', category: '衣類' }, { name: 'セーター・重ね着', category: '衣類' }, { name: 'ヒートテック等のインナー', category: '衣類' },
+    { name: '手袋', category: '衣類' }, { name: 'マフラー', category: '衣類' }, { name: 'ニット帽', category: '衣類' },
+    { name: '滑りにくい靴・ブーツ', category: '衣類' }, { name: 'カイロ', category: '日用品' }, { name: 'リップクリーム・保湿クリーム', category: '洗面' }
+  ] }
+];
 function renderPacking() {
   if (!trips.length) {
-    view.innerHTML = '<div class="page-title">持ち物</div><div class="empty">持ち物リストは旅行ごとに作ります。<br><button class="btn" onclick="openTripEditor(null)">旅行を作成</button></div>';
+    view.innerHTML = '<div class="page-title">持ち物</div><div class="empty">持ち物リストは旅行ごとに作ります。<br><button class="btn" onclick="openTripEditor(null)">旅行を作成</button><br><button class="btn ghost" style="margin-top:10px" onclick="createSampleTrip(this)">サンプルで試す</button></div>';
     return;
   }
   if (!state.packTripId || !getTrip(state.packTripId)) state.packTripId = (state.tripId && getTrip(state.tripId)) ? state.tripId : trips[0].id;
@@ -886,8 +1173,9 @@ function renderPacking() {
     trips.map(x => '<button class="chip' + (x.id === t.id ? ' active' : '') + '" onclick="state.packTripId=\'' + x.id + '\';renderPacking()">' + esc(x.name || '無題') + '</button>').join('') + '</div>';
   h += '<div class="progress-note">' + esc(t.name) + '：' + done + ' / ' + list.length + ' 準備済み' + (pEditable ? '' : '（閲覧専用のため変更できません）') + '</div>';
   list.forEach(p => {
+    const sub = [p.category, p.memo].filter(x => x).join(' ・ ');
     h += '<div class="pack-item' + (p.checked ? ' done' : '') + '"><input type="checkbox"' + (p.checked ? ' checked' : '') + (pEditable ? '' : ' disabled') + ' onchange="togglePack(\'' + p.id + '\')">' +
-      '<div class="nm">' + esc(p.name) + (p.memo ? '<div class="memo">' + esc(p.memo) + '</div>' : '') + '</div>' +
+      '<div class="nm">' + esc(p.name) + (sub ? '<div class="memo">' + esc(sub) + '</div>' : '') + '</div>' +
       (pEditable ? '<button class="icon-btn" aria-label="削除" onclick="askDeletePack(\'' + p.id + '\')">' + icon('x', 18) + '</button>' : '') + '</div>';
   });
   if (!list.length) h += '<div class="empty">持ち物はまだ登録されていません。' + (pEditable ? '<br>下のフォームから追加してください。' : '') + '</div>';
@@ -895,7 +1183,8 @@ function renderPacking() {
     h += '<div class="card"><label class="f" style="margin-top:0">持ち物を追加</label><input type="text" id="p-name" placeholder="例：充電器">' +
       '<div class="ferr" id="err-pname"></div>' +
       '<label class="f">メモ（任意）</label><input type="text" id="p-memo" placeholder="">' +
-      '<button class="btn block" onclick="addPack()">追加</button></div>';
+      '<button class="btn block" onclick="addPack()">追加</button>' +
+      '<button class="btn ghost block" onclick="openPackTemplateModal()">テンプレートから追加</button></div>';
   }
   view.innerHTML = h;
 }
@@ -931,6 +1220,79 @@ function askDeletePack(id) {
       showToast('削除しました');
     }
   });
+}
+
+/* ----- 持ち物テンプレート／他の旅行からコピー ----- */
+function packExistingNames(t) {
+  const s = {};
+  t.data.packing.forEach(p => { s[String(p.name || '').trim()] = true; });
+  return s;
+}
+function applyPackAdditions(t, candidates) {
+  const existing = packExistingNames(t);
+  let added = 0, skipped = 0;
+  candidates.forEach(c => {
+    const name = String(c.name || '').trim();
+    if (!name) return;
+    if (existing[name]) { skipped++; return; }
+    existing[name] = true;
+    t.data.packing.push({ id: uid(), tripId: t.id, name, memo: c.memo || '', category: c.category || '', checked: false });
+    added++;
+  });
+  if (added) { t.updatedAt = Date.now(); save(); }
+  return { added, skipped };
+}
+function openPackTemplateModal() {
+  const t = getTrip(state.packTripId); if (!t) return;
+  if (!guardEdit(t)) return;
+  const others = trips.filter(x => x.id !== t.id && x.data.packing.length);
+  openModal(modalHead('テンプレートから追加') +
+    '<label class="f" style="margin-top:0">テンプレートを選ぶ</label>' +
+    '<div class="chips" style="padding-bottom:4px">' + PACK_TEMPLATES.map((tp, i) => '<button class="chip' + (i === 0 ? ' active' : '') + '" data-tpl="' + tp.id + '" onclick="selectPackTemplate(this)">' + tp.label + '</button>').join('') + '</div>' +
+    '<div id="tpl-items"></div>' +
+    '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" onclick="applyPackTemplate()">選択した項目を追加</button></div>' +
+    '<div class="divider"><label class="f" style="margin-top:0">他の旅行からコピー</label>' +
+    (others.length
+      ? '<select id="tpl-copy-trip">' + others.map(x => '<option value="' + x.id + '">' + esc(x.name || '無題の旅行') + '（' + x.data.packing.length + '件）</option>').join('') + '</select>' +
+        '<button class="btn ghost block" onclick="copyPackFromTrip()">この旅行の持ち物を取り込む</button>' +
+        '<div class="progress-note">同じ名前の持ち物はスキップされます。</div>'
+      : '<div class="progress-note">コピー元になる旅行がありません。</div>') +
+    '</div>');
+  renderPackTemplateItems(PACK_TEMPLATES[0].id);
+}
+function selectPackTemplate(btn) {
+  document.querySelectorAll('.chip[data-tpl]').forEach(b => b.classList.toggle('active', b === btn));
+  renderPackTemplateItems(btn.getAttribute('data-tpl'));
+}
+function renderPackTemplateItems(tplId) {
+  const box = document.getElementById('tpl-items');
+  if (!box) return;
+  const t = getTrip(state.packTripId); if (!t) return;
+  const tp = PACK_TEMPLATES.find(x => x.id === tplId) || PACK_TEMPLATES[0];
+  const existing = packExistingNames(t);
+  box.setAttribute('data-tpl', tp.id);
+  box.innerHTML = tp.items.map((it, i) => {
+    const dup = !!existing[it.name];
+    return '<label class="checkline tpl-line"><input type="checkbox" class="tpl-check" data-idx="' + i + '"' + (dup ? '' : ' checked') + '><span>' + esc(it.name) + ' <span class="memo">' + esc(it.category || '') + '</span>' + (dup ? ' <span class="memo">（追加済み）</span>' : '') + '</span></label>';
+  }).join('');
+}
+function applyPackTemplate() {
+  const t = getTrip(state.packTripId); if (!t) return;
+  const box = document.getElementById('tpl-items');
+  const tp = PACK_TEMPLATES.find(x => x.id === (box ? box.getAttribute('data-tpl') : '')) || PACK_TEMPLATES[0];
+  const picked = [];
+  document.querySelectorAll('.tpl-check').forEach(cb => { if (cb.checked) picked.push(tp.items[Number(cb.getAttribute('data-idx'))]); });
+  if (!picked.length) { showToast('追加する項目が選択されていません'); return; }
+  const r = applyPackAdditions(t, picked);
+  closeModal(); renderPacking();
+  showToast(r.added + '件追加しました' + (r.skipped ? '（' + r.skipped + '件は重複のためスキップ）' : ''));
+}
+function copyPackFromTrip() {
+  const t = getTrip(state.packTripId); if (!t) return;
+  const src = getTrip(val('tpl-copy-trip')); if (!src) return;
+  const r = applyPackAdditions(t, src.data.packing.map(p => ({ name: p.name, memo: p.memo || '', category: p.category || '' })));
+  closeModal(); renderPacking();
+  showToast(r.added + '件取り込みました' + (r.skipped ? '（' + r.skipped + '件は重複のためスキップ）' : ''));
 }
 
 /* ---------- 見つける ---------- */
@@ -1004,7 +1366,7 @@ function renderSettings() {
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.3<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算）／費用・予算／持ち物／宿泊施設／天気（Open-Meteo）／計画表の印刷／Googleマップ連携／Google Maps API連携（キー設定時）／アカウント・共有（オーナー/管理者/編集者/閲覧者）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／航空便情報（キー設定時）</div></div>';
+    '<div class="trip-meta">TabiLog v2.4<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル）／費用・予算／割り勘・精算／持ち物（テンプレート付き）／宿泊施設／天気（Open-Meteo）／計画表の印刷／Googleマップ連携／Google Maps API連携（キー設定時）／アカウント・共有（メール招待・招待リンク、オーナー/管理者/編集者/閲覧者）／旅行の複製／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／航空便情報（キー設定時）</div></div>';
 }
 async function reloadFromServer() {
   try {
@@ -1088,10 +1450,13 @@ function importData(input) {
 }
 
 /* ---------- 共有 ---------- */
+const inviteLinksCache = {};
 function openShareModal(tripId) {
   const t = getTrip(tripId); if (!t) return;
   openModal(modalHead('共有') + '<div id="share-box">' + shareBoxInner(t) + '</div>');
   if (!membersCache[t.id]) loadMembers(t);
+  const myRole = t.myRole || 'viewer';
+  if (myRole === 'owner' || myRole === 'admin') loadInviteLinks(t);
 }
 function shareBoxInner(t) {
   const members = membersCache[t.id];
@@ -1115,6 +1480,7 @@ function shareBoxInner(t) {
       '<label class="f">役割</label><select id="inv-role"><option value="viewer">閲覧者</option><option value="editor">編集者</option><option value="admin">管理者</option></select>' +
       '<button class="btn block" id="inv-btn" onclick="inviteMember(\'' + t.id + '\')">招待</button>' +
       '<div class="progress-note">相手が TabiLog に登録済みのメールアドレスを指定してください。</div>';
+    h += inviteLinksHtml(t);
   }
   if (myRole !== 'owner') {
     h += '<button class="btn danger-text block" onclick="askLeaveTrip(\'' + t.id + '\')">この旅行から退出する</button>';
@@ -1208,6 +1574,142 @@ function askLeaveTrip(localId) {
   });
 }
 
+/* ---------- 招待リンク ---------- */
+function inviteLinkUrl(token) {
+  return location.origin + serverBase() + '/#join=' + token;
+}
+function inviteLinksHtml(t) {
+  const links = inviteLinksCache[t.id];
+  let h = '<div class="divider"><h2 class="sec" style="margin-top:0">招待リンク</h2>' +
+    '<div class="trip-meta">リンクを知っている人が、ログイン後にそのまま参加できます。</div>' +
+    '<label class="f">役割</label><select id="invl-role"><option value="viewer">閲覧者</option><option value="editor">編集者</option></select>' +
+    '<div class="ferr" id="err-invl"></div>' +
+    '<button class="btn ghost-accent block" id="invl-btn" onclick="createInviteLink(\'' + t.id + '\')">リンクを発行</button>';
+  if (!links) {
+    h += '<div class="progress-note">発行済みリンクを読み込み中…</div>';
+  } else if (!links.length) {
+    h += '<div class="progress-note">発行済みのリンクはありません。</div>';
+  } else {
+    h += links.map(l => {
+      const url = l.url || inviteLinkUrl(l.token);
+      return '<div class="invite-link-row"><div class="il-main"><span class="tag">' + roleLabel(l.role) + '</span>' +
+        '<input type="text" readonly value="' + esc(url) + '" onclick="this.select()" aria-label="招待リンクのURL"></div>' +
+        '<button class="btn ghost small" onclick="copyInviteLink(this,\'' + esc(url) + '\')">コピー</button>' +
+        '<button class="btn danger-text small" onclick="askRevokeInviteLink(\'' + t.id + '\',\'' + l.token + '\')">失効</button></div>';
+    }).join('');
+  }
+  return h + '</div>';
+}
+async function loadInviteLinks(t) {
+  if (!authToken) return;
+  try {
+    const res = await apiFetch('/api/trips/' + encodeURIComponent(t.id) + '/invite-links');
+    if (!res.ok) { inviteLinksCache[t.id] = inviteLinksCache[t.id] || []; refreshShareBox(t); return; }
+    const body = await res.json();
+    inviteLinksCache[t.id] = body.links || [];
+    refreshShareBox(t);
+  } catch (e) {
+    inviteLinksCache[t.id] = inviteLinksCache[t.id] || [];
+    refreshShareBox(t);
+  }
+}
+async function createInviteLink(localId) {
+  const t = getTrip(localId); if (!t) return;
+  const role = val('invl-role') || 'viewer';
+  setErr('err-invl', '');
+  const btn = document.getElementById('invl-btn');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiFetch('/api/trips/' + encodeURIComponent(t.id) + '/invite-links', { method: 'POST', body: JSON.stringify({ role }) });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) { setErr('err-invl', body.error || 'リンクを発行できませんでした'); if (btn) btn.disabled = false; return; }
+    if (!inviteLinksCache[t.id]) inviteLinksCache[t.id] = [];
+    inviteLinksCache[t.id].unshift(body);
+    refreshShareBox(t);
+    showToast('招待リンクを発行しました');
+  } catch (e) {
+    setErr('err-invl', 'サーバーに接続できませんでした。通信環境を確認してください');
+    if (btn) btn.disabled = false;
+  }
+}
+function copyInviteLink(btn, url) {
+  const done = () => { if (btn) { const old = btn.textContent; btn.textContent = 'コピーしました'; setTimeout(() => { btn.textContent = old; }, 1600); } };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(url).then(done).catch(() => { window.prompt('このURLをコピーしてください', url); });
+  } else {
+    window.prompt('このURLをコピーしてください', url);
+  }
+}
+function askRevokeInviteLink(localId, token) {
+  const t = getTrip(localId); if (!t) return;
+  confirmModal({
+    title: '招待リンクを失効', danger: true, okLabel: '失効する',
+    body: 'この招待リンクを失効します。リンクを知っていても、今後は参加できなくなります。',
+    onOk: async () => {
+      try {
+        const res = await apiFetch('/api/trips/' + encodeURIComponent(t.id) + '/invite-links/' + encodeURIComponent(token), { method: 'DELETE' });
+        if (!res.ok) { const b = await res.json().catch(() => ({})); showToast(b.error || '失効できませんでした', true); return; }
+        inviteLinksCache[t.id] = (inviteLinksCache[t.id] || []).filter(l => l.token !== token);
+        openShareModal(t.id);
+        showToast('招待リンクを失効しました');
+      } catch (e) { showToast('サーバーに接続できませんでした', true); }
+    }
+  });
+}
+/* 起動時の #join=<token> を保持し、ログイン後に参加確認を出す */
+let pendingJoinToken = '';
+let joinProcessing = false;
+function captureJoinTokenFromHash() {
+  const m = /#join=([^&]+)/.exec(location.hash || '');
+  if (!m) return;
+  pendingJoinToken = decodeURIComponent(m[1]);
+  try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { location.hash = ''; }
+}
+async function processPendingJoin() {
+  if (!pendingJoinToken || !account || joinProcessing) return;
+  const token = pendingJoinToken;
+  joinProcessing = true;
+  try {
+    const res = await apiFetch('/api/invite-links/' + encodeURIComponent(token));
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !body.trip) {
+      pendingJoinToken = '';
+      showToast(body.error || '招待リンクが無効です', true);
+      return;
+    }
+    const info = body.trip;
+    openModal(modalHead('旅行への招待') +
+      '<div class="body-text">「' + esc(info.name || '無題の旅行') + '」に招待されています。</div>' +
+      '<div class="trip-meta">' + (info.destination ? esc(info.destination) + '<br>' : '') +
+      (info.start ? fmtDate(info.start) + ' 〜 ' + fmtDate(info.end) + '<br>' : '') +
+      '役割：' + roleLabel(body.role) + '</div>' +
+      (body.alreadyMember
+        ? '<div class="progress-note">あなたは既にこの旅行のメンバーです。</div><div class="actions"><button class="btn ghost" onclick="closeModal()">閉じる</button><button class="btn" onclick="acceptJoin(\'' + token + '\',\'' + info.id + '\')">旅行を開く</button></div>'
+        : '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" id="join-btn" onclick="acceptJoin(\'' + token + '\',\'' + info.id + '\')">参加する</button></div>'));
+  } catch (e) {
+    /* 接続できない場合はトークンを保持し、次回ログイン時に再試行する */
+  }
+  joinProcessing = false;
+}
+async function acceptJoin(token, tripId) {
+  const btn = document.getElementById('join-btn');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiFetch('/api/invite-links/' + encodeURIComponent(token) + '/accept', { method: 'POST', body: JSON.stringify({}) });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) { showToast(body.error || '参加できませんでした', true); if (btn) btn.disabled = false; return; }
+    pendingJoinToken = '';
+    await fetchTrips().catch(() => {});
+    closeModal();
+    state.tab = 'trips';
+    openTrip(body.tripId || tripId);
+    showToast('旅行に参加しました');
+  } catch (e) {
+    showToast('サーバーに接続できませんでした', true);
+    if (btn) btn.disabled = false;
+  }
+}
+
 /* ---------- 天気（Open-Meteo、APIキー不要） ---------- */
 var WX = {};
 try { WX = JSON.parse(localStorage.getItem('tabilog_wx') || '{}'); } catch (e) { WX = {}; }
@@ -1289,7 +1791,7 @@ function openPrintView(tripId) {
     if (!items.length && !exps.length) { h += '<div class="meta">予定なし</div>'; return; }
     h += '<table>' + items.map(it => it.kind === 'move'
       ? '<tr class="move"><td class="time">' + fmtMin(it._start) + '〜' + fmtMin(it._end) + '</td><td>移動（' + esc(it.transport || '電車') + '）' + (it.title ? '：' + esc(it.title) : '') + '</td><td>' + (it.travelMin || 0) + '分</td><td>' + (it.cost ? yen(it.cost) : '') + '</td></tr>'
-      : '<tr><td class="time">' + fmtMin(it._start) + '〜' + fmtMin(it._end) + '</td><td><b>' + esc(it.title || '予定') + '</b>' + (it.memo ? '<br><span class="meta">' + esc(it.memo) + '</span>' : '') + '</td><td>滞在' + (it.stayMin || 0) + '分</td><td>' + (it.cost ? yen(it.cost) : '') + '</td></tr>').join('') + '</table>';
+      : '<tr><td class="time">' + fmtMin(it._start) + '〜' + fmtMin(it._end) + '</td><td><b>' + esc(it.title || '予定') + '</b>（' + genreOf(it) + '）' + (it.memo ? '<br><span class="meta">' + esc(it.memo) + '</span>' : '') + '</td><td>滞在' + (it.stayMin || 0) + '分</td><td>' + (it.cost ? yen(it.cost) : '') + '</td></tr>').join('') + '</table>';
     if (exps.length) h += '<div style="font-size:13.5px;margin-top:4px">' + exps.map(e => esc(e.title) + '（' + esc(e.category) + '）' + yen(e.amount)).join(' ／ ') + '</div>';
   });
   if (packs.length) h += '<h2>持ち物</h2><div style="font-size:13.5px">' + packs.map(p => (p.checked ? '☑ ' : '☐ ') + esc(p.name)).join('　') + '</div>';
@@ -1414,7 +1916,7 @@ function addPlaceToTrip(i) {
   const t = getTrip(tripId);
   if (!guardEdit(t)) return;
   if (!tripId || !day) { setFormErr('err-addplace', '旅行と日付を選んでください（日程が設定された旅行が対象です）'); return; }
-  t.data.items.push({ id: uid(), tripId, date: day, kind: 'stay', title: r.name || '', memo: r.formatted_address || '', startMin: null, stayMin: 60, cost: 0, category: '施設・観光費' });
+  t.data.items.push({ id: uid(), tripId, date: day, kind: 'stay', genre: '観光', title: r.name || '', memo: r.formatted_address || '', startMin: null, stayMin: 60, cost: 0, category: '施設・観光費' });
   t.updatedAt = Date.now();
   save(); closeModal();
   showToast('「' + (r.name || '') + '」を ' + fmtDate(day) + ' の予定に追加しました');
@@ -1899,6 +2401,7 @@ async function afterLogin() {
   state.tab = 'home'; state.tripId = null;
   render();
   checkNotifications();
+  processPendingJoin();
 }
 
 /* ---------- 起動・読み込み・接続エラー ---------- */
@@ -1935,6 +2438,7 @@ async function handleGoogleTokenFromHash() {
   return true;
 }
 async function boot() {
+  captureJoinTokenFromHash();
   loadAppConfig().then(() => { if (!account && !authToken) renderAuth(authMode); });
   if (await handleGoogleTokenFromHash()) return;
   if (!authToken) { renderAuth('login'); return; }
@@ -1950,6 +2454,7 @@ async function boot() {
     booted = true;
     render();
     checkNotifications();
+    processPendingJoin();
   } catch (e) {
     if (!account) { renderAuth('login'); return; }
     renderBootError();
