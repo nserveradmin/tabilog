@@ -1,5 +1,5 @@
 'use strict';
-/* TabiLog v2.17 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.18 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps連携（サーバー経由） / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
@@ -112,7 +112,7 @@ try {
   account = JSON.parse(localStorage.getItem(USER_LS) || 'null');
 } catch (e) { authToken = ''; account = null; }
 let trips = [];              /* サーバーから取得した旅行（data を内包） */
-let appConfig = { googleEnabled: false, mapsEnabled: false, flightsEnabled: false };
+let appConfig = { googleEnabled: false, mapsEnabled: false, flightsEnabled: false, transitEnabled: false };
 let membersCache = {};
 let state = { tab: 'home', tripId: null, day: null, sub: 'schedule' };
 let booted = false;
@@ -1104,6 +1104,7 @@ function openItemEditor(id, kind) {
       durPresetsHtml() +
       (it && it.durAuto ? '<div class="progress-note">所要時間は自動取得した値です。変更すると手動設定として保護され、まとめて取得では上書きされません。</div>' : '') +
       (it && mapsEnabled() ? '<button class="textlink" onclick="closeModal();fetchMoveDuration(\'' + it.id + '\')">所要時間を自動取得</button>' : '') +
+      (it && transitEnabled() ? '<div id="f-transit-wrap" style="display:none"><button type="button" class="btn ghost small" onclick="fetchTransitDuration(\'' + it.id + '\')">所要時間を取得</button><div class="progress-note" id="f-transit-note"></div></div>' : '') +
       '<div id="f-flight-wrap" style="display:none">' +
       '<label class="f">便名</label><input type="text" id="f-flightno" value="' + esc(it ? (it.flightNo || '') : '') + '" placeholder="例：NH105">' +
       '<div class="progress-note" id="f-flightinfo">' + esc(it ? (it.flightInfo || '') : '') + '</div>' +
@@ -1457,6 +1458,7 @@ function doCandidateToItem(cid) {
   const c = (t.data.candidates || []).find(x => x.id === cid); if (!c) return;
   const day = val('cand-day'); if (!day) return;
   const ni = { id: uid(), tripId: t.id, date: day, kind: 'stay', genre: genreOf(c), title: c.title || '', memo: c.memo || '', startMin: null, stayMin: 60, cost: 0, category: '施設・観光費', payer: '', split: false };
+  if (typeof c.lat === 'number' && typeof c.lng === 'number') { ni.lat = c.lat; ni.lng = c.lng; }
   stampEntry(ni, true);
   t.data.items.push(ni);
   t.data.candidates = t.data.candidates.filter(x => x.id !== cid);
@@ -1471,6 +1473,8 @@ function addPlaceToCandidates(i) {
   if (!guardEdit(t)) return;
   if (!Array.isArray(t.data.candidates)) t.data.candidates = [];
   const c = { id: uid(), tripId: t.id, title: r.name || '', genre: '観光', memo: r.formatted_address || '' };
+  const loc = r.geometry && r.geometry.location;
+  if (loc && typeof loc.lat === 'number' && typeof loc.lng === 'number') { c.lat = loc.lat; c.lng = loc.lng; }
   stampEntry(c, true);
   t.data.candidates.push(c);
   t.updatedAt = Date.now();
@@ -1846,7 +1850,7 @@ function renderSettings() {
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.17<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索・所要時間の自動取得（サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理者画面（サーバー設定時）／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
+    '<div class="trip-meta">TabiLog v2.18<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理者画面（サーバー設定時）／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
     '<div style="margin-top:10px;font-size:13px"><a href="privacy" style="color:var(--accent-dark)">プライバシーポリシー</a></div></div>';
 }
 async function reloadFromServer() {
@@ -2514,6 +2518,9 @@ function addPlaceToTrip(i) {
   const day = val('ap-day');
   if (!t || !day) { setFormErr('err-addplace', '日付を選んでください（日程が設定された旅行が対象です）'); return; }
   const ni = { id: uid(), tripId: t.id, date: day, kind: 'stay', genre: '観光', title: r.name || '', memo: r.formatted_address || '', startMin: null, stayMin: 60, cost: 0, category: '施設・観光費', payer: '', split: false };
+  /* v2.18：Places の座標を予定に持たせる（NAVITIME の経路検索で使う） */
+  const loc = r.geometry && r.geometry.location;
+  if (loc && typeof loc.lat === 'number' && typeof loc.lng === 'number') { ni.lat = loc.lat; ni.lng = loc.lng; }
   stampEntry(ni, true);
   t.data.items.push(ni);
   t.updatedAt = Date.now();
@@ -2593,6 +2600,61 @@ async function fetchAllMoveDurations() {
   if (done) t.updatedAt = Date.now();
   save(); renderPlan();
   showToast('取得 ' + done + '件／スキップ ' + skipped + '件' + (fares ? '／運賃も取得 ' + fares + '件' : ''), true);
+}
+
+/* ---------- NAVITIME 連携（v2.18：電車の所要時間・乗り換え・運賃、サーバープロキシ経由） ----------
+   RapidAPI のキーはサーバーの env にだけ置き、ブラウザは TabiLog サーバーのプロキシ経由で呼ぶ。
+   有効かどうかは /api/config の transitEnabled で判断する（キー自体はクライアントに渡らない）。
+   NAVITIME は座標同士でしか検索できないため、移動の前後の予定（Directions の自動取得と同じ
+   「直前・直後の予定」）に座標が付いている場合にだけ使える。座標は「見つける」の検索結果から
+   追加した予定に付く（addPlaceToTrip / 候補経由で lat/lng を保存する）。
+   月500リクエストの上限があるため、サーバー側で同一区間・同日の結果をキャッシュしている。 */
+function transitEnabled() { return !!appConfig.transitEnabled; }
+/* 移動の直前・直後の予定を取り、両方に座標があれば {startLat,startLng,goalLat,goalLng} を返す */
+function moveCoordEndpoints(dayList, itemId) {
+  const pos = dayList.findIndex(x => x.id === itemId);
+  if (pos < 0) return null;
+  let from = null, to = null;
+  for (let i = pos - 1; i >= 0; i--) { if (dayList[i].kind === 'stay') { from = dayList[i]; break; } }
+  for (let i = pos + 1; i < dayList.length; i++) { if (dayList[i].kind === 'stay') { to = dayList[i]; break; } }
+  if (!from || !to) return null;
+  const ok = x => typeof x.lat === 'number' && typeof x.lng === 'number' && isFinite(x.lat) && isFinite(x.lng);
+  if (!ok(from) || !ok(to)) return null;
+  return { startLat: from.lat, startLng: from.lng, goalLat: to.lat, goalLng: to.lng };
+}
+/* 移動エディタ内の「所要時間を取得」：結果を所要時間欄（と運賃があれば費用欄）へ反映する */
+async function fetchTransitDuration(id) {
+  const note = document.getElementById('f-transit-note');
+  const setNote = msg => { if (note) note.textContent = msg; };
+  const t = getTrip(state.tripId); if (!t) return;
+  const item = t.data.items.find(i => i.id === id); if (!item) return;
+  const dayList = computeDay(t, item.date);
+  const ep = moveCoordEndpoints(dayList, id);
+  if (!ep) { setNote('座標のある予定同士の移動で使えます。「見つける」の検索結果から追加した予定には座標が付きます。'); return; }
+  const computed = dayList.find(x => x.id === id);
+  const startMin = computed && computed._start != null ? computed._start : 540;
+  const startTime = item.date + 'T' + String(Math.floor(startMin / 60)).padStart(2, '0') + ':' + String(startMin % 60).padStart(2, '0') + ':00';
+  setNote('取得中…');
+  try {
+    const data = await apiPostJSON('/api/transit/route', { startLat: ep.startLat, startLng: ep.startLng, goalLat: ep.goalLat, goalLng: ep.goalLng, startTime });
+    if (!data || data.durationMin == null) { setNote('経路を取得できませんでした。'); return; }
+    const durEl = document.getElementById('f-dur');
+    if (durEl) durEl.value = data.durationMin;
+    let msg = 'NAVITIME の経路：約' + data.durationMin + '分';
+    if (data.transitCount != null) msg += '／乗換 ' + data.transitCount + '回';
+    if (data.fare != null) {
+      const costEl = document.getElementById('f-cost');
+      if (costEl) costEl.value = data.fare;
+      const catEl = document.getElementById('f-cat');
+      if (catEl) catEl.value = '交通費';
+      msg += '／運賃 ' + yen(data.fare) + '（費用に反映しました）';
+    }
+    if (data.cached) msg += '（サーバーのキャッシュから取得）';
+    msg += '。保存すると予定に反映されます。';
+    setNote(msg);
+  } catch (e) {
+    setNote('取得できませんでした。時間をおいてもう一度お試しください。');
+  }
 }
 
 /* ----- 地図について -----
@@ -2810,9 +2872,11 @@ let editingFlightInfo = '';
 function flightsEnabled() { return !!appConfig.flightsEnabled; }
 function toggleFlightFields() {
   const sel = document.getElementById('f-transport');
+  if (!sel) return;
   const wrap = document.getElementById('f-flight-wrap');
-  if (!sel || !wrap) return;
-  wrap.style.display = sel.value === '飛行機' ? '' : 'none';
+  if (wrap) wrap.style.display = sel.value === '飛行機' ? '' : 'none';
+  const twrap = document.getElementById('f-transit-wrap');
+  if (twrap) twrap.style.display = sel.value === '電車' ? '' : 'none';
 }
 function fmtFlightTime(iso) { return iso ? String(iso).slice(5, 10).replace('-', '/') + ' ' + String(iso).slice(11, 16) : ''; }
 function fmtFlightInfo(f) {

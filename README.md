@@ -4,7 +4,7 @@
 
 仕様書は [docs/spec.md](docs/spec.md)（企画概要・要件定義・UI/UX設計・追加要件・DB設計・技術選定）。
 
-## 現在の実装（v2.17）
+## 現在の実装（v2.18）
 
 フロントエンドはフレームワークなしの HTML/CSS/JavaScript（SPA）。Go + SQLite の単一バイナリサーバー（`server/`）がアカウント・保存・共有を担う。v2.1 で通知・遅延時の調整提案・Googleログイン・航空便情報・運賃取得・おすすめチップを追加し、仕様書の機能はすべて実装済みとなった（OAuth の設定と再デプロイはユーザー作業として残る）。
 
@@ -27,6 +27,18 @@ v2.5 では画面構成を再編した（機能は不変、サーバー変更な
 - **ヘッダーのスリム化**：ワードマークのみにし、「次の旅行まで◯日」のメタ表示は廃止（日数はホームの「次の旅行」カードに一本化）
 - **設定**：Google Maps / Aviationstack の API キーは「高度な設定」の折りたたみ（既定は閉）の中へ移した
 - **旅行の作成モーダル簡素化**：新規作成時は「旅行名・日程・カバー」のみ表示し、目的地・予算・メモは編集時のみ表示する
+
+v2.18 では **NAVITIME 連携（電車の所要時間・乗り換え・運賃の自動取得）** を追加した（Google Maps のキーを使わずに電車の所要時間を数値で出すため。RapidAPI 経由の「NAVITIME Route (totalnavi)」を使う）：
+
+- **提供元とプラン**：RapidAPI のマーケットプレイスで NAVITIME JAPAN が提供する「NAVITIME Route (totalnavi)」。**Basic プランは無料・月500リクエスト（ハードリミット。超過時はエラーになるだけで課金されない）**、50リクエスト/分。RapidAPI の無料プランは登録のみならクレジットカード不要。なお RapidAPI 版はバスが検索対象外で、電車も時刻表そのものではなく平均時間ベースの経路になる（計画用途では十分な精度）
+- **サーバー**：キーは env `RAPIDAPI_KEY`（RapidAPI の X-RapidAPI-Key）にだけ置き、クライアントには渡らない。`GET /api/config` に `transitEnabled`（キーの有無だけ）を追加。認証必須プロキシ `POST /api/transit/route` が `{startLat, startLng, goalLat, goalLng, startTime（任意、"YYYY-MM-DDTHH:MM:SS" の JST）}` を受け、NAVITIME の `route_transit`（start/goal は「緯度,経度」、limit=1）を呼び、最初の候補から `{durationMin, fare, transitCount, distanceM, cached}` に正規化して返す。キー未設定時は 503、上流エラー・経路なしは 502、レート制限は既存プロキシと同じ30回/分/IP
+- **レスポンスの正規化**（NAVITIME API 2.0 仕様書の経路例・「運賃計算結果の見方」と、RapidAPI playground のパラメータ定義、RapidAPI 経由の実利用例で確認）：所要時間は `items[0].summary.move.time`（分）、距離は `distance`（m）、乗換回数は `transit_count`。運賃は `summary.move.fare` の区分オブジェクト（unit_0=普通運賃、unit_48=IC運賃、unit_1=自由席特急料金、unit_2=指定席特急料金、unit_3=グリーン特急料金、unit_128_train 等は定期券で対象外）から、仕様書の案内通り「普通運賃（unit_0、無ければ unit_48）＋ sections の fare_detail で `default_extra_fare=true` の金額の合計」で「最低限必要となる運賃」を求める。取れない項目は null で返す
+- **クォータ節約のキャッシュ**：新テーブル `transit_cache`（cache_key / result / created_at）に、座標を小数3桁に丸めた区間＋日付をキーとして正規化結果を保存し、**24時間以内の同一条件は上流を呼ばずに再利用**する（応答に `cached: true` が付く）。月500回の上限を無駄にしないための必須機構
+- **クライアント**：移動エディタで交通手段が「電車」のとき（既存の移動項目のみ）、transitEnabled なら「所要時間を取得」ボタンを表示する（交通手段の選択に連動して出し分け）。NAVITIME は座標同士でしか検索できないため、座標の取り方は Directions の自動取得と同じ「移動の直前・直後の予定」を使い、**両方の予定に座標が付いている場合にだけ**取得できる。座標が無い場合は「座標のある予定同士の移動で使えます」とヒントを出す。座標は「見つける」の Places 検索結果から追加した予定（と候補経由の予定）に lat/lng として保存されるようになった（v2.18 で addPlaceToTrip / addPlaceToCandidates / doCandidateToItem が geometry を引き継ぐ）。取得結果はエディタ内の所要時間欄に反映し、運賃が取れたら費用欄にも反映する（費目は「交通費」に寄せる）。保存は従来通りエディタの保存ボタンから
+- **プライバシーポリシー**：`privacy.html` の「外部サービスの利用」に NAVITIME（RapidAPI 経由）の項目を追加した（移動元・移動先の緯度経度が送信される旨、サーバーにキーがある場合のみ）
+- **申込手順の概略**（サーバー管理者の作業）：RapidAPI（rapidapi.com）に無料登録 → 「NAVITIME Route (totalnavi)」のページで Basic プラン（$0）を Subscribe → 発行される X-RapidAPI-Key を `/etc/tabilog/tabilog.env` に `RAPIDAPI_KEY=...` として追記 → サービスを再起動する。それだけで電車セグメントの「所要時間を取得」が有効になる
+- **検証用ノブ**：env `NAVITIME_API_BASE` で上流のベース URL を差し替えられる（既定は `https://navitime-route-totalnavi.p.rapidapi.com`）。スクラッチ検証ではモックサーバーを指して正規化とキャッシュを確認した
+- **サービスワーカー**：キャッシュ名を `tabilog-shell-v2.18` に上げた
 
 v2.17 では **パスワード再設定（パスワードを忘れた場合）** を追加した（従来は再設定の手段がなく、パスワードを忘れるとログインできなくなっていた）：
 
@@ -211,6 +223,8 @@ v2.6 ではスマホ表示の細部を仕上げた（機能・サーバー変更
 | `GOOGLE_REDIRECT_URL` | `https://nserver.taila9210d.ts.net/tabilog/auth/google/callback` | Google 側に登録するリダイレクトURI（サーバーはパス部分 `/auth/google/callback` で受ける） |
 | `GOOGLE_MAPS_API_KEY` | （空） | Google Maps Platform の API キー（サーバー専用、Places / Directions / Geocoding 用）。設定時のみスポット検索・所要時間の自動取得が有効になる。クライアントには渡らない |
 | `AVIATIONSTACK_API_KEY` | （空） | Aviationstack の API キー（サーバー専用）。設定時のみ航空便の運航情報取得が有効になる。クライアントには渡らない |
+| `RAPIDAPI_KEY` | （空） | RapidAPI のキー（サーバー専用）。「NAVITIME Route (totalnavi)」の Basic プラン（無料・月500回）を購読したキー。設定時のみ電車の経路・所要時間・乗り換え・運賃の自動取得が有効になる。クライアントには渡らない |
+| `NAVITIME_API_BASE` | `https://navitime-route-totalnavi.p.rapidapi.com` | NAVITIME プロキシの上流ベース URL（通常は変更しない。スクラッチ検証でモックを指すためのノブ） |
 | `ADMIN_EMAILS` | （空） | 管理者のメールアドレス（カンマ区切り、大文字小文字を区別しない）。登録ユーザーのうちここに載った人が管理者になり、設定タブから管理画面（ユーザー・旅行の一覧、アカウント停止／復帰）が使える |
 | `SMTP_HOST` | （空） | パスワード再設定メールの送信に使う SMTP サーバー。`SMTP_FROM` と両方設定された場合のみメール送信し、未設定なら再設定リンクをサーバーログに出力する |
 | `SMTP_PORT` | `587` | SMTP ポート |
@@ -227,7 +241,7 @@ mkdir -p web   # フロント一式（index.html / app.js / style.css / manifest
 JWT_SIGNING_KEY=<32文字以上のランダム文字列> DATABASE_PATH=/var/lib/tabilog/tabilog.db ./tabilog-server
 ```
 
-- API：`POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/forgot-password`（常に汎用応答で200）、`POST /api/auth/reset-password`、`GET /api/auth/me`、`GET /api/config`（Googleログイン・Maps・航空便情報の有効可否。キー値は含まない）、`GET /auth/google/start`、`GET /auth/google/callback`、`GET/POST /api/trips`、`PUT/DELETE /api/trips/:id`、`GET/POST /api/trips/:id/members`、`PUT/DELETE /api/trips/:id/members/:userId`、`POST/GET /api/trips/:id/invite-links`、`DELETE /api/trips/:id/invite-links/:token`、`GET /api/invite-links/:token`、`POST /api/invite-links/:token/accept`、`POST /api/maps/places`・`POST /api/maps/directions`・`POST /api/maps/geocode`・`POST /api/flights/lookup`（いずれも認証必須の外部APIプロキシ）、`GET /api/admin/overview`・`GET /api/admin/users`・`POST /api/admin/users/:id/suspend`・`POST /api/admin/users/:id/reset-link`・`GET /api/admin/trips`（いずれも管理者専用）、`GET /home`・`GET /privacy`・`GET /reset`（ログイン不要の公開ページ）、`GET /health`
+- API：`POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/forgot-password`（常に汎用応答で200）、`POST /api/auth/reset-password`、`GET /api/auth/me`、`GET /api/config`（Googleログイン・Maps・航空便情報・NAVITIME電車経路の有効可否。キー値は含まない）、`GET /auth/google/start`、`GET /auth/google/callback`、`GET/POST /api/trips`、`PUT/DELETE /api/trips/:id`、`GET/POST /api/trips/:id/members`、`PUT/DELETE /api/trips/:id/members/:userId`、`POST/GET /api/trips/:id/invite-links`、`DELETE /api/trips/:id/invite-links/:token`、`GET /api/invite-links/:token`、`POST /api/invite-links/:token/accept`、`POST /api/maps/places`・`POST /api/maps/directions`・`POST /api/maps/geocode`・`POST /api/flights/lookup`・`POST /api/transit/route`（NAVITIME 電車経路。結果は transit_cache に24時間キャッシュ）（いずれも認証必須の外部APIプロキシ）、`GET /api/admin/overview`・`GET /api/admin/users`・`POST /api/admin/users/:id/suspend`・`POST /api/admin/users/:id/reset-link`・`GET /api/admin/trips`（いずれも管理者専用）、`GET /home`・`GET /privacy`・`GET /reset`（ログイン不要の公開ページ）、`GET /health`
 - レート制限（ログイン10回/分、登録5回/分、パスワード再設定の依頼5回/分・実行10回/分、外部APIプロキシ30回/分、IP単位）、セキュリティヘッダー、JSONボディ上限12MB
 - 旅行の保存はヘッダー項目＋ `data` JSON（items/expenses/packing/accommodations）の一括保存で、更新時は `baseUpdatedAt` による楽観チェック（競合時は 409 でサーバー側コピーを返す）
 
@@ -246,10 +260,11 @@ JWT_SIGNING_KEY=<32文字以上のランダム文字列> DATABASE_PATH=/var/lib/
 機能の実装は完了しているが、有効化には以下が残っている：
 
 1. **Googleログイン用の OAuth クライアント**：Google Cloud で OAuth クライアント（Web）を作成し、リダイレクトURI に `https://nserver.taila9210d.ts.net/tabilog/auth/google/callback` を登録。サーバーの環境変数 `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` に設定する
-2. **再デプロイ**：v2.17 のバイナリとフロントを配置し直す（`sudo bash ~/tabilog-deploy/install.sh` を再実行。デプロイキットの中身を v2.17 に差し替えてから）
+2. **再デプロイ**：v2.18 のバイナリとフロントを配置し直す（`sudo bash ~/tabilog-deploy/install.sh` を再実行。デプロイキットの中身を v2.18 に差し替えてから）
 3. **Maps / 航空便情報の有効化（任意）**：上記 v2.12 の有効化手順の通り、`/etc/tabilog/tabilog.env` に `GOOGLE_MAPS_API_KEY` / `AVIATIONSTACK_API_KEY` を追記して再起動する。キーの発行自体はサーバー管理者の作業として残る
 4. **管理者の有効化（任意）**：上記 v2.14 の手順の通り、`/etc/tabilog/tabilog.env` に `ADMIN_EMAILS=...` を追記して再起動する
 5. **OAuth 同意画面の公開（任意）**：Google Cloud の OAuth 同意画面で、ホームページ URL に `https://nserver.taila9210d.ts.net/tabilog/home`、プライバシー ポリシー URL に `https://nserver.taila9210d.ts.net/tabilog/privacy` を登録し、アプリを「本番環境に公開」する（v2.15 で両ページを用意済み。公開しない場合はテストユーザーのみ Google ログイン可能）
 6. **パスワード再設定メールの SMTP 設定（任意）**：`/etc/tabilog/tabilog.env` に `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` を追記して再起動すると、再設定リンクがメールで届くようになる。**未設定のままでも再設定は可能**で、その場合リンクはサーバーログに出力される。取得方法は `journalctl -u tabilog.service -n 200 | grep "password reset link"`（行の形式は `password reset link for <メールアドレス>: <URL>`）。また、管理画面の「再設定リンク」ボタンからも発行でき、そちらは SMTP 設定に依存しない
+7. **NAVITIME（電車の所要時間）の有効化（任意）**：RapidAPI に無料登録し、「NAVITIME Route (totalnavi)」の Basic プラン（$0、月500回）を Subscribe して、発行された X-RapidAPI-Key を `/etc/tabilog/tabilog.env` に `RAPIDAPI_KEY=...` として追記し、サービスを再起動する。同一区間・同日の取得結果はサーバーが24時間キャッシュするので、上限は通常の利用では十分に収まる想定。座標のある予定（「見つける」の検索結果から追加した予定）同士の電車移動で使える
 
 ※クライアント側の APIキー入力は v2.10 で廃止し、v2.12 でサーバー側キー方式に移行済み。キーは `/api/config` に含まれず外に出ない。埋め込み地図は廃止され、Googleマップへのリンクで代替している。

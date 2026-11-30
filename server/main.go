@@ -1,4 +1,4 @@
-// TabiLog サーバー v2.17
+// TabiLog サーバー v2.18
 // Go + SQLite 単一バイナリ。アカウント認証（JWT/bcrypt）、旅行の保存と共有（役割ベース権限）を提供する。
 // フロントエンドは ./web から静的配信し、/api/* を API として処理する（1プロセス構成）。
 package main
@@ -14,8 +14,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/smtp"
@@ -49,6 +51,8 @@ type Server struct {
 	googleRedirect string
 	mapsKey        string
 	aviationKey    string
+	rapidKey       string
+	navitimeBase   string
 	proxyLimiter   *rateLimiter
 	upstream       *http.Client
 	adminEmails    map[string]bool
@@ -541,6 +545,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		"googleEnabled":  s.googleEnabled(),
 		"mapsEnabled":    s.mapsKey != "",
 		"flightsEnabled": s.aviationKey != "",
+		"transitEnabled": s.rapidKey != "",
 	})
 }
 
@@ -692,6 +697,212 @@ func (s *Server) handleFlightLookup(w http.ResponseWriter, r *http.Request) {
 	}
 	u := "https://api.aviationstack.com/v1/flights?access_key=" + url.QueryEscape(s.aviationKey) + "&flight_iata=" + url.QueryEscape(no)
 	s.proxyGet(w, u)
+}
+
+/* ---------- NAVITIME 連携（v2.18：電車の経路・所要時間、RapidAPI 経由） ----------
+   RapidAPI の「NAVITIME Route (totalnavi)」を使う。Basic プランは無料・月500リクエスト
+   （ハードリミット）のため、同一区間・同日の結果は transit_cache に保存して再利用し、
+   上流へのリクエストを節約する。キーは env RAPIDAPI_KEY にだけ置く（クライアントに渡らない）。
+
+   レスポンスのマッピング根拠（NAVITIME API 2.0 仕様書の経路例・RapidAPI playground の
+   パラメータ定義、および RapidAPI 経由の実利用例で確認）：
+   - 経路候補は items 配列。最初の候補の summary.move を使う
+   - summary.move.time = 合計所要時間（分）、distance = 合計距離（m）、transit_count = 乗換回数
+   - summary.move.fare は運賃区分ごとの合計オブジェクト（unit_0=普通運賃、unit_48=IC運賃、
+     unit_1=自由席特急料金、unit_2=指定席特急料金、unit_3=グリーン特急料金、unit_128_train 等は定期券）
+   - 「最低限必要となる運賃」は仕様書の案内通り、普通運賃（unit_0、無ければ unit_48）に
+     sections[].transport.fare_detail[] のうち default_extra_fare=true の金額を加算して求める
+     （fare_detail の id=0 は乗車券分でフラグが付かないため二重計上にはならない）
+   - RapidAPI 版はバス検索不可・電車は平均時間ベース（時刻表そのものではない） */
+
+const navitimeDefaultBase = "https://navitime-route-totalnavi.p.rapidapi.com"
+const transitCacheTTL = 24 * 60 * 60 // 24時間（秒）
+
+type transitResult struct {
+	DurationMin  *int `json:"durationMin"`
+	Fare         *int `json:"fare"`
+	TransitCount *int `json:"transitCount"`
+	DistanceM    *int `json:"distanceM"`
+	Cached       bool `json:"cached"`
+}
+
+type navitimeResponse struct {
+	Items []struct {
+		Summary struct {
+			Move struct {
+				Time         *float64           `json:"time"`
+				Distance     *float64           `json:"distance"`
+				TransitCount *int               `json:"transit_count"`
+				Fare         map[string]float64 `json:"fare"`
+			} `json:"move"`
+		} `json:"summary"`
+		Sections []struct {
+			Transport *struct {
+				FareDetail []struct {
+					Fare             float64 `json:"fare"`
+					DefaultExtraFare bool    `json:"default_extra_fare"`
+				} `json:"fare_detail"`
+			} `json:"transport"`
+		} `json:"sections"`
+	} `json:"items"`
+}
+
+/*
+navitimeNormalize は NAVITIME の生レスポンスをクライアント向けの形に正規化する。
+
+	経路候補が無い場合は ok=false を返す。取れない項目は nil（JSON では null）になる。
+*/
+func navitimeNormalize(body []byte) (transitResult, bool) {
+	var nr navitimeResponse
+	if err := json.Unmarshal(body, &nr); err != nil || len(nr.Items) == 0 {
+		return transitResult{}, false
+	}
+	item := nr.Items[0]
+	mv := item.Summary.Move
+	res := transitResult{TransitCount: mv.TransitCount}
+	if mv.Time != nil {
+		v := int(math.Round(*mv.Time))
+		res.DurationMin = &v
+	}
+	if mv.Distance != nil {
+		v := int(math.Round(*mv.Distance))
+		res.DistanceM = &v
+	}
+	if len(mv.Fare) > 0 {
+		base, ok := mv.Fare["unit_0"]
+		if !ok {
+			base, ok = mv.Fare["unit_48"]
+		}
+		if ok {
+			extra := 0.0
+			for _, sec := range item.Sections {
+				if sec.Transport == nil {
+					continue
+				}
+				for _, fd := range sec.Transport.FareDetail {
+					if fd.DefaultExtraFare {
+						extra += fd.Fare
+					}
+				}
+			}
+			v := int(math.Round(base + extra))
+			res.Fare = &v
+		}
+	}
+	return res, true
+}
+
+func transitCacheKey(startLat, startLng, goalLat, goalLng float64, date string) string {
+	raw := fmt.Sprintf("%.3f,%.3f>%.3f,%.3f@%s", startLat, startLng, goalLat, goalLng, date)
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func navitimeHost(base string) string {
+	if u, err := url.Parse(base); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return "navitime-route-totalnavi.p.rapidapi.com"
+}
+
+/*
+fetchNavitime は NAVITIME Route (totalnavi) の route_transit を呼ぶ。
+
+	RapidAPI 上のパスは /route_transit（実利用例で確認）。404 の場合のみ NAVITIME 直 API と
+	同じ /route/transit でも試す。戻り値は (本文, HTTPステータス, 通信エラー)。
+*/
+func (s *Server) fetchNavitime(start, goal, startTime string) ([]byte, int, error) {
+	paths := []string{"/route_transit", "/route/transit"}
+	var body []byte
+	var status int
+	for i, p := range paths {
+		u := s.navitimeBase + p + "?start=" + url.QueryEscape(start) + "&goal=" + url.QueryEscape(goal) +
+			"&start_time=" + url.QueryEscape(startTime) + "&limit=1"
+		req, err := http.NewRequest("GET", u, nil)
+		if err != nil {
+			return nil, 0, err
+		}
+		req.Header.Set("X-RapidAPI-Key", s.rapidKey)
+		req.Header.Set("X-RapidAPI-Host", navitimeHost(s.navitimeBase))
+		resp, err := s.upstream.Do(req)
+		if err != nil {
+			return nil, 0, err
+		}
+		body, err = io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if err != nil {
+			return nil, 0, err
+		}
+		status = resp.StatusCode
+		if status != http.StatusNotFound || i == len(paths)-1 {
+			break
+		}
+	}
+	return body, status, nil
+}
+
+func (s *Server) handleTransitRoute(w http.ResponseWriter, r *http.Request) {
+	if !s.proxyPre(w, r, s.rapidKey) {
+		return
+	}
+	var req struct {
+		StartLat  *float64 `json:"startLat"`
+		StartLng  *float64 `json:"startLng"`
+		GoalLat   *float64 `json:"goalLat"`
+		GoalLng   *float64 `json:"goalLng"`
+		StartTime string   `json:"startTime"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "リクエストが不正です")
+		return
+	}
+	if req.StartLat == nil || req.StartLng == nil || req.GoalLat == nil || req.GoalLng == nil ||
+		*req.StartLat < -90 || *req.StartLat > 90 || *req.GoalLat < -90 || *req.GoalLat > 90 ||
+		*req.StartLng < -180 || *req.StartLng > 180 || *req.GoalLng < -180 || *req.GoalLng > 180 {
+		writeErr(w, http.StatusBadRequest, "座標が不正です")
+		return
+	}
+	jst := time.FixedZone("JST", 9*60*60)
+	startDt := time.Now().In(jst)
+	if st := strings.TrimSpace(req.StartTime); st != "" {
+		parsed, err := time.ParseInLocation("2006-01-02T15:04:05", st, jst)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "startTime の形式が不正です")
+			return
+		}
+		startDt = parsed
+	}
+	/* キャッシュ：座標を小数3桁に丸めた区間＋日付で引き、24時間以内の結果は再利用する */
+	key := transitCacheKey(*req.StartLat, *req.StartLng, *req.GoalLat, *req.GoalLng, startDt.Format("2006-01-02"))
+	var cachedBody string
+	var cachedAt int64
+	if err := s.db.QueryRow(`SELECT result, created_at FROM transit_cache WHERE cache_key=?`, key).Scan(&cachedBody, &cachedAt); err == nil &&
+		time.Now().Unix()-cachedAt < transitCacheTTL {
+		var res transitResult
+		if json.Unmarshal([]byte(cachedBody), &res) == nil {
+			res.Cached = true
+			writeJSON(w, http.StatusOK, res)
+			return
+		}
+	}
+	coord := func(lat, lng float64) string {
+		return strconv.FormatFloat(lat, 'f', 6, 64) + "," + strconv.FormatFloat(lng, 'f', 6, 64)
+	}
+	body, status, err := s.fetchNavitime(coord(*req.StartLat, *req.StartLng), coord(*req.GoalLat, *req.GoalLng), startDt.Format("2006-01-02T15:04:05"))
+	if err != nil || status != http.StatusOK {
+		writeErr(w, http.StatusBadGateway, "外部サービスでエラーが発生しました")
+		return
+	}
+	res, ok := navitimeNormalize(body)
+	if !ok {
+		writeErr(w, http.StatusBadGateway, "経路が見つかりませんでした")
+		return
+	}
+	if stored, err := json.Marshal(res); err == nil {
+		_, _ = s.db.Exec(`INSERT OR REPLACE INTO transit_cache(cache_key, result, created_at) VALUES(?,?,?)`,
+			key, string(stored), time.Now().Unix())
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleGoogleStart(w http.ResponseWriter, r *http.Request) {
@@ -1607,6 +1818,11 @@ func main() {
 	);
 	CREATE INDEX IF NOT EXISTS idx_password_resets_user ON password_resets(user_id);
 	CREATE INDEX IF NOT EXISTS idx_password_resets_hash ON password_resets(token_hash);
+	CREATE TABLE IF NOT EXISTS transit_cache(
+		cache_key TEXT PRIMARY KEY,
+		result TEXT NOT NULL,
+		created_at INTEGER NOT NULL
+	);
 	`
 	if _, err := db.Exec(schema); err != nil {
 		log.Fatal(err)
@@ -1664,6 +1880,8 @@ func main() {
 		googleRedirect: envOr("GOOGLE_REDIRECT_URL", "https://nserver.taila9210d.ts.net/tabilog/auth/google/callback"),
 		mapsKey:        os.Getenv("GOOGLE_MAPS_API_KEY"),
 		aviationKey:    os.Getenv("AVIATIONSTACK_API_KEY"),
+		rapidKey:       os.Getenv("RAPIDAPI_KEY"),
+		navitimeBase:   envOr("NAVITIME_API_BASE", navitimeDefaultBase),
 		proxyLimiter:   newRateLimiter(),
 		upstream:       &http.Client{Timeout: 10 * time.Second},
 		adminEmails:    adminEmails,
@@ -1698,6 +1916,7 @@ func main() {
 	mux.HandleFunc("POST /api/maps/directions", s.auth(s.handleMapsDirections))
 	mux.HandleFunc("POST /api/maps/geocode", s.auth(s.handleMapsGeocode))
 	mux.HandleFunc("POST /api/flights/lookup", s.auth(s.handleFlightLookup))
+	mux.HandleFunc("POST /api/transit/route", s.auth(s.handleTransitRoute))
 	mux.HandleFunc("GET /api/admin/overview", s.auth(s.admin(s.handleAdminOverview)))
 	mux.HandleFunc("GET /api/admin/users", s.auth(s.admin(s.handleAdminUsers)))
 	mux.HandleFunc("POST /api/admin/users/{id}/suspend", s.auth(s.admin(s.handleAdminSuspend)))
