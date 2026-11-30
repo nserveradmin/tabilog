@@ -4,7 +4,7 @@
 
 仕様書は [docs/spec.md](docs/spec.md)（企画概要・要件定義・UI/UX設計・追加要件・DB設計・技術選定）。
 
-## 現在の実装（v2.18）
+## 現在の実装（v2.19）
 
 フロントエンドはフレームワークなしの HTML/CSS/JavaScript（SPA）。Go + SQLite の単一バイナリサーバー（`server/`）がアカウント・保存・共有を担う。v2.1 で通知・遅延時の調整提案・Googleログイン・航空便情報・運賃取得・おすすめチップを追加し、仕様書の機能はすべて実装済みとなった（OAuth の設定と再デプロイはユーザー作業として残る）。
 
@@ -27,6 +27,19 @@ v2.5 では画面構成を再編した（機能は不変、サーバー変更な
 - **ヘッダーのスリム化**：ワードマークのみにし、「次の旅行まで◯日」のメタ表示は廃止（日数はホームの「次の旅行」カードに一本化）
 - **設定**：Google Maps / Aviationstack の API キーは「高度な設定」の折りたたみ（既定は閉）の中へ移した
 - **旅行の作成モーダル簡素化**：新規作成時は「旅行名・日程・カバー」のみ表示し、目的地・予算・メモは編集時のみ表示する
+
+v2.19 では **スポット検索の Yahoo!ローカルサーチ API 化** を追加した（Google Maps のキーを使わない方針のため、キー未設定で止まっていた「見つける」のスポット検索を Yahoo! Open Local Platform（YOLP）で復活させる）：
+
+- **提供元とプラン**：Yahoo!デベロッパーネットワークの Yahoo!ローカルサーチ API（YOLP）。**無料**（Yahoo! JAPAN ID でアプリケーションを登録し、Client ID（アプリケーションID）を発行するだけ。クレジットカード不要）。利用上限は1アプリケーションあたり50,000リクエスト/日で、個人利用では十分すぎる枠
+- **サーバー**：キーは env `YAHOO_APP_ID` にだけ置き、クライアントには渡らない。`GET /api/config` に `yahooEnabled`（キーの有無だけ）を追加。`POST /api/maps/places` をプロバイダ切替式にし、**`YAHOO_APP_ID` があれば Yahoo を優先**し、なければ従来の Google Places（どちらも無ければ 503）。Yahoo へのリクエストは `GET https://map.yahooapis.jp/search/local/V1/localSearch?appid=...&query=...&output=json&results=20` で、リクエストに lat/lng が含まれていれば位置絞り込み（任意で dist、最大20km）も中継する。レート制限は既存プロキシと同じ30回/分/IP
+- **レスポンスの正規化**（公式リファレンス https://developer.yahoo.co.jp/webapi/map/openlocalplatform/v1/localsearch.html で確認）：YOLP の応答は `ResultInfo`（Status=200 が正常）＋ `Feature` 配列（0件のとき Feature は無い）。各 Feature の `Name` → name、`Property.Address` → formatted_address、`Geometry.Coordinates`（「経度,緯度」の順のカンマ区切り文字列）を分解して geometry.location {lat, lng} に変換し、**Google Places テキスト検索と同じ形** `{status:"OK", results:[...]}` で返す。YOLP の標準応答には評価（星・件数）が含まれないため rating は付けず、検索結果カードでは「評価情報なし」表示になる。エラー応答（HTTP エラー／Error オブジェクト／ResultInfo.Status≠200）は 502 に変換する
+- **クレジット表示**：Yahoo!デベロッパーネットワークの API はクレジット表示が必須（公式「クレジット表示」ページ https://developer.yahoo.co.jp/attribution/ ）。「見つける」で Yahoo が有効なとき、画面下部に公式スニペット（テキストリンク形式「Webサービス by Yahoo! JAPAN」→ https://developer.yahoo.co.jp/sitemap/ ）を改変せずそのまま表示する
+- **クライアント**：検索可否の判定を `placesEnabled()`（mapsEnabled または yahooEnabled、優先順位はサーバーと同じ Yahoo → Google）に変更し、「見つける」の案内文は有効なプロバイダに合わせて出し分ける。検索結果から予定・候補に追加する際の座標（lat/lng）保存は v2.18 の仕組み（addPlaceToTrip / addPlaceToCandidates / doCandidateToItem）が、正規化で geometry を付けているため Yahoo 結果でもそのまま働く。Directions（所要時間の自動取得）は Google 専用のままで mapsEnabled で判定する
+- **プライバシーポリシー**：`privacy.html` の「外部サービスの利用」に Yahoo!ローカルサーチ API の項目を追加した（検索キーワードと、位置絞り込み時の位置情報が送信される旨、サーバーに ID がある場合のみ）
+- **取得手順の概略**（サーバー管理者の作業）：Yahoo!デベロッパーネットワーク（developer.yahoo.co.jp）に Yahoo! JAPAN ID でログイン → ご利用ガイドの手順でアプリケーションを新規登録 → 発行された Client ID（アプリケーションID）を `/etc/tabilog/tabilog.env` に `YAHOO_APP_ID=...` として追記 → サービスを再起動する。それだけで「見つける」の検索が Yahoo で有効になる
+- **検証用ノブ**：env `YAHOO_API_BASE` で上流のベース URL を差し替えられる（既定は `https://map.yahooapis.jp`）。スクラッチ検証ではモックサーバーを指して正規化を確認した
+- **規約上の注意**：YOLP の利用方法では、取得した情報を意図して保存（キャッシュを含む）することは原則として認められていない。TabiLog では検索結果そのものは保存せず、ユーザーが選んだ場所を自分の旅行計画の予定として登録する従来の使い方（Google Places 時代と同じ）を踏襲しているが、運用判断として留意すること
+- **サービスワーカー**：キャッシュ名を `tabilog-shell-v2.19` に上げた
 
 v2.18 では **NAVITIME 連携（電車の所要時間・乗り換え・運賃の自動取得）** を追加した（Google Maps のキーを使わずに電車の所要時間を数値で出すため。RapidAPI 経由の「NAVITIME Route (totalnavi)」を使う）：
 
@@ -225,6 +238,8 @@ v2.6 ではスマホ表示の細部を仕上げた（機能・サーバー変更
 | `AVIATIONSTACK_API_KEY` | （空） | Aviationstack の API キー（サーバー専用）。設定時のみ航空便の運航情報取得が有効になる。クライアントには渡らない |
 | `RAPIDAPI_KEY` | （空） | RapidAPI のキー（サーバー専用）。「NAVITIME Route (totalnavi)」の Basic プラン（無料・月500回）を購読したキー。設定時のみ電車の経路・所要時間・乗り換え・運賃の自動取得が有効になる。クライアントには渡らない |
 | `NAVITIME_API_BASE` | `https://navitime-route-totalnavi.p.rapidapi.com` | NAVITIME プロキシの上流ベース URL（通常は変更しない。スクラッチ検証でモックを指すためのノブ） |
+| `YAHOO_APP_ID` | （空） | Yahoo!デベロッパーネットワークの Client ID（アプリケーションID、サーバー専用）。設定時のみスポット検索が Yahoo!ローカルサーチ API で有効になる（`GOOGLE_MAPS_API_KEY` より優先）。クライアントには渡らない |
+| `YAHOO_API_BASE` | `https://map.yahooapis.jp` | Yahoo!ローカルサーチ プロキシの上流ベース URL（通常は変更しない。スクラッチ検証でモックを指すためのノブ） |
 | `ADMIN_EMAILS` | （空） | 管理者のメールアドレス（カンマ区切り、大文字小文字を区別しない）。登録ユーザーのうちここに載った人が管理者になり、設定タブから管理画面（ユーザー・旅行の一覧、アカウント停止／復帰）が使える |
 | `SMTP_HOST` | （空） | パスワード再設定メールの送信に使う SMTP サーバー。`SMTP_FROM` と両方設定された場合のみメール送信し、未設定なら再設定リンクをサーバーログに出力する |
 | `SMTP_PORT` | `587` | SMTP ポート |
@@ -241,7 +256,7 @@ mkdir -p web   # フロント一式（index.html / app.js / style.css / manifest
 JWT_SIGNING_KEY=<32文字以上のランダム文字列> DATABASE_PATH=/var/lib/tabilog/tabilog.db ./tabilog-server
 ```
 
-- API：`POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/forgot-password`（常に汎用応答で200）、`POST /api/auth/reset-password`、`GET /api/auth/me`、`GET /api/config`（Googleログイン・Maps・航空便情報・NAVITIME電車経路の有効可否。キー値は含まない）、`GET /auth/google/start`、`GET /auth/google/callback`、`GET/POST /api/trips`、`PUT/DELETE /api/trips/:id`、`GET/POST /api/trips/:id/members`、`PUT/DELETE /api/trips/:id/members/:userId`、`POST/GET /api/trips/:id/invite-links`、`DELETE /api/trips/:id/invite-links/:token`、`GET /api/invite-links/:token`、`POST /api/invite-links/:token/accept`、`POST /api/maps/places`・`POST /api/maps/directions`・`POST /api/maps/geocode`・`POST /api/flights/lookup`・`POST /api/transit/route`（NAVITIME 電車経路。結果は transit_cache に24時間キャッシュ）（いずれも認証必須の外部APIプロキシ）、`GET /api/admin/overview`・`GET /api/admin/users`・`POST /api/admin/users/:id/suspend`・`POST /api/admin/users/:id/reset-link`・`GET /api/admin/trips`（いずれも管理者専用）、`GET /home`・`GET /privacy`・`GET /reset`（ログイン不要の公開ページ）、`GET /health`
+- API：`POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/forgot-password`（常に汎用応答で200）、`POST /api/auth/reset-password`、`GET /api/auth/me`、`GET /api/config`（Googleログイン・Maps・Yahooスポット検索・航空便情報・NAVITIME電車経路の有効可否。キー値は含まない）、`GET /auth/google/start`、`GET /auth/google/callback`、`GET/POST /api/trips`、`PUT/DELETE /api/trips/:id`、`GET/POST /api/trips/:id/members`、`PUT/DELETE /api/trips/:id/members/:userId`、`POST/GET /api/trips/:id/invite-links`、`DELETE /api/trips/:id/invite-links/:token`、`GET /api/invite-links/:token`、`POST /api/invite-links/:token/accept`、`POST /api/maps/places`・`POST /api/maps/directions`・`POST /api/maps/geocode`・`POST /api/flights/lookup`・`POST /api/transit/route`（NAVITIME 電車経路。結果は transit_cache に24時間キャッシュ）（いずれも認証必須の外部APIプロキシ）、`GET /api/admin/overview`・`GET /api/admin/users`・`POST /api/admin/users/:id/suspend`・`POST /api/admin/users/:id/reset-link`・`GET /api/admin/trips`（いずれも管理者専用）、`GET /home`・`GET /privacy`・`GET /reset`（ログイン不要の公開ページ）、`GET /health`
 - レート制限（ログイン10回/分、登録5回/分、パスワード再設定の依頼5回/分・実行10回/分、外部APIプロキシ30回/分、IP単位）、セキュリティヘッダー、JSONボディ上限12MB
 - 旅行の保存はヘッダー項目＋ `data` JSON（items/expenses/packing/accommodations）の一括保存で、更新時は `baseUpdatedAt` による楽観チェック（競合時は 409 でサーバー側コピーを返す）
 
@@ -260,11 +275,12 @@ JWT_SIGNING_KEY=<32文字以上のランダム文字列> DATABASE_PATH=/var/lib/
 機能の実装は完了しているが、有効化には以下が残っている：
 
 1. **Googleログイン用の OAuth クライアント**：Google Cloud で OAuth クライアント（Web）を作成し、リダイレクトURI に `https://nserver.taila9210d.ts.net/tabilog/auth/google/callback` を登録。サーバーの環境変数 `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` に設定する
-2. **再デプロイ**：v2.18 のバイナリとフロントを配置し直す（`sudo bash ~/tabilog-deploy/install.sh` を再実行。デプロイキットの中身を v2.18 に差し替えてから）
+2. **再デプロイ**：v2.19 のバイナリとフロントを配置し直す（`sudo bash ~/tabilog-deploy/install.sh` を再実行。デプロイキットの中身を v2.19 に差し替えてから）
 3. **Maps / 航空便情報の有効化（任意）**：上記 v2.12 の有効化手順の通り、`/etc/tabilog/tabilog.env` に `GOOGLE_MAPS_API_KEY` / `AVIATIONSTACK_API_KEY` を追記して再起動する。キーの発行自体はサーバー管理者の作業として残る
 4. **管理者の有効化（任意）**：上記 v2.14 の手順の通り、`/etc/tabilog/tabilog.env` に `ADMIN_EMAILS=...` を追記して再起動する
 5. **OAuth 同意画面の公開（任意）**：Google Cloud の OAuth 同意画面で、ホームページ URL に `https://nserver.taila9210d.ts.net/tabilog/home`、プライバシー ポリシー URL に `https://nserver.taila9210d.ts.net/tabilog/privacy` を登録し、アプリを「本番環境に公開」する（v2.15 で両ページを用意済み。公開しない場合はテストユーザーのみ Google ログイン可能）
 6. **パスワード再設定メールの SMTP 設定（任意）**：`/etc/tabilog/tabilog.env` に `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` を追記して再起動すると、再設定リンクがメールで届くようになる。**未設定のままでも再設定は可能**で、その場合リンクはサーバーログに出力される。取得方法は `journalctl -u tabilog.service -n 200 | grep "password reset link"`（行の形式は `password reset link for <メールアドレス>: <URL>`）。また、管理画面の「再設定リンク」ボタンからも発行でき、そちらは SMTP 設定に依存しない
 7. **NAVITIME（電車の所要時間）の有効化（任意）**：RapidAPI に無料登録し、「NAVITIME Route (totalnavi)」の Basic プラン（$0、月500回）を Subscribe して、発行された X-RapidAPI-Key を `/etc/tabilog/tabilog.env` に `RAPIDAPI_KEY=...` として追記し、サービスを再起動する。同一区間・同日の取得結果はサーバーが24時間キャッシュするので、上限は通常の利用では十分に収まる想定。座標のある予定（「見つける」の検索結果から追加した予定）同士の電車移動で使える
+8. **スポット検索（Yahoo!ローカルサーチ）の有効化（任意）**：Yahoo!デベロッパーネットワーク（developer.yahoo.co.jp）に Yahoo! JAPAN ID でログインし、アプリケーションを新規登録して Client ID（アプリケーションID）を発行。`/etc/tabilog/tabilog.env` に `YAHOO_APP_ID=...` として追記し、サービスを再起動する。設定すると「見つける」の検索が Yahoo で有効になり（Google のキーより優先）、画面下部には必須のクレジットが表示される
 
 ※クライアント側の APIキー入力は v2.10 で廃止し、v2.12 でサーバー側キー方式に移行済み。キーは `/api/config` に含まれず外に出ない。埋め込み地図は廃止され、Googleマップへのリンクで代替している。

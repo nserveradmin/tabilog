@@ -53,6 +53,8 @@ type Server struct {
 	aviationKey    string
 	rapidKey       string
 	navitimeBase   string
+	yahooAppID     string
+	yahooBase      string
 	proxyLimiter   *rateLimiter
 	upstream       *http.Client
 	adminEmails    map[string]bool
@@ -546,6 +548,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		"mapsEnabled":    s.mapsKey != "",
 		"flightsEnabled": s.aviationKey != "",
 		"transitEnabled": s.rapidKey != "",
+		"yahooEnabled":   s.yahooAppID != "",
 	})
 }
 
@@ -606,6 +609,13 @@ func (s *Server) proxyPre(w http.ResponseWriter, r *http.Request, key string) bo
 }
 
 func (s *Server) handleMapsPlaces(w http.ResponseWriter, r *http.Request) {
+	/* v2.19：プロバイダ切替。YAHOO_APP_ID があれば Yahoo!ローカルサーチを優先し、
+	   結果は Google Places と同じ形に正規化して返す（クライアントは無改造で使える）。
+	   なければ従来の Google Places プロキシ（キー未設定なら 503）。 */
+	if s.yahooAppID != "" {
+		s.handlePlacesYahoo(w, r)
+		return
+	}
 	if !s.proxyPre(w, r, s.mapsKey) {
 		return
 	}
@@ -623,6 +633,156 @@ func (s *Server) handleMapsPlaces(w http.ResponseWriter, r *http.Request) {
 	}
 	u := "https://maps.googleapis.com/maps/api/place/textsearch/json?language=ja&query=" + url.QueryEscape(q) + "&key=" + url.QueryEscape(s.mapsKey)
 	s.proxyGet(w, u)
+}
+
+/* ---------- Yahoo!ローカルサーチ連携（v2.19：スポット検索、YOLP） ----------
+   Google Maps のキーを使わない方針のため、「見つける」のスポット検索を
+   Yahoo! Open Local Platform（YOLP）のローカルサーチ API で代替する。無料で、
+   Yahoo!デベロッパーネットワークでアプリケーションを登録して発行される
+   Client ID（アプリケーションID）を env YAHOO_APP_ID にだけ置く（クライアントに渡らない）。
+   上限は1アプリケーションあたり50,000リクエスト/日。
+
+   レスポンスのマッピング根拠（公式リファレンス
+   https://developer.yahoo.co.jp/webapi/map/openlocalplatform/v1/localsearch.html で確認）：
+   - 応答は ResultInfo（Status=200 が正常）＋ Feature 配列（0件のとき Feature は無い）
+   - Feature.Name が施設名、Feature.Property.Address が1行住所
+   - Feature.Geometry.Coordinates は「経度,緯度」の順のカンマ区切り文字列（世界測地系）
+   - エラー時は HTTP エラーで Error オブジェクト（Code / Message）が返る
+   正規化先は Google Places テキスト検索と同じ形 {status:"OK", results:[{name,
+   formatted_address, geometry:{location:{lat,lng}}}]} とし、クライアント
+   （discoverPlacesSearch / placeCardHtml / addPlaceToTrip 等）を無改造で使う。
+   YOLP の標準応答には評価（星・件数）が含まれないため、結果に rating は付けない
+   （クライアント側は「評価情報なし」表示になる）。
+
+   クレジット表示：Yahoo!デベロッパーネットワークの API はクレジット表示が必須
+   （公式「クレジット表示」ページ developer.yahoo.co.jp/attribution/）。
+   クライアントは Yahoo 有効時に「見つける」画面下部へ公式スニペットを表示する。 */
+
+const yahooDefaultBase = "https://map.yahooapis.jp"
+
+type yolpResponse struct {
+	ResultInfo struct {
+		Count  int `json:"Count"`
+		Total  int `json:"Total"`
+		Status int `json:"Status"`
+	} `json:"ResultInfo"`
+	Feature []struct {
+		Name     string `json:"Name"`
+		Geometry struct {
+			Type        string `json:"Type"`
+			Coordinates string `json:"Coordinates"`
+		} `json:"Geometry"`
+		Property struct {
+			Address string `json:"Address"`
+		} `json:"Property"`
+	} `json:"Feature"`
+	Error *struct {
+		Code    int    `json:"Code"`
+		Message string `json:"Message"`
+	} `json:"Error"`
+}
+
+type placeLocation struct {
+	Lat float64 `json:"lat"`
+	Lng float64 `json:"lng"`
+}
+
+type placeGeometry struct {
+	Location placeLocation `json:"location"`
+}
+
+type placeResult struct {
+	Name             string         `json:"name"`
+	FormattedAddress string         `json:"formatted_address"`
+	Geometry         *placeGeometry `json:"geometry,omitempty"`
+}
+
+// yolpNormalize は YOLP の生レスポンスを Google Places と同じ形に正規化する。
+// エラー応答・Status 異常・パース失敗の場合は ok=false を返す。
+func yolpNormalize(body []byte) (map[string]interface{}, bool) {
+	var yr yolpResponse
+	if err := json.Unmarshal(body, &yr); err != nil {
+		return nil, false
+	}
+	if yr.Error != nil {
+		return nil, false
+	}
+	if yr.ResultInfo.Status != 0 && yr.ResultInfo.Status != 200 {
+		return nil, false
+	}
+	results := []placeResult{}
+	for _, f := range yr.Feature {
+		pr := placeResult{Name: f.Name, FormattedAddress: f.Property.Address}
+		parts := strings.Split(f.Geometry.Coordinates, ",")
+		if len(parts) == 2 {
+			lng, errLng := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
+			lat, errLat := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
+			if errLng == nil && errLat == nil {
+				pr.Geometry = &placeGeometry{Location: placeLocation{Lat: lat, Lng: lng}}
+			}
+		}
+		results = append(results, pr)
+	}
+	return map[string]interface{}{"status": "OK", "results": results}, true
+}
+
+func (s *Server) handlePlacesYahoo(w http.ResponseWriter, r *http.Request) {
+	if !s.proxyPre(w, r, s.yahooAppID) {
+		return
+	}
+	var req struct {
+		Query string   `json:"query"`
+		Lat   *float64 `json:"lat"`
+		Lng   *float64 `json:"lng"`
+		Dist  *float64 `json:"dist"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "リクエストが不正です")
+		return
+	}
+	q := strings.TrimSpace(req.Query)
+	if q == "" {
+		writeErr(w, http.StatusBadRequest, "キーワードを入力してください")
+		return
+	}
+	u := s.yahooBase + "/search/local/V1/localSearch?appid=" + url.QueryEscape(s.yahooAppID) +
+		"&query=" + url.QueryEscape(q) + "&output=json&results=20"
+	/* 任意の位置絞り込み（lat/lon は両方そろった場合のみ、dist は最大20km） */
+	if req.Lat != nil && req.Lng != nil {
+		if *req.Lat < -90 || *req.Lat > 90 || *req.Lng < -180 || *req.Lng > 180 {
+			writeErr(w, http.StatusBadRequest, "座標が不正です")
+			return
+		}
+		u += "&lat=" + strconv.FormatFloat(*req.Lat, 'f', 6, 64) + "&lon=" + strconv.FormatFloat(*req.Lng, 'f', 6, 64)
+		if req.Dist != nil {
+			if *req.Dist <= 0 || *req.Dist > 20 {
+				writeErr(w, http.StatusBadRequest, "検索距離が不正です")
+				return
+			}
+			u += "&dist=" + strconv.FormatFloat(*req.Dist, 'f', 2, 64)
+		}
+	}
+	resp, err := s.upstream.Get(u)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "外部サービスに接続できませんでした")
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		writeErr(w, http.StatusBadGateway, "外部サービスでエラーが発生しました")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "外部サービスでエラーが発生しました")
+		return
+	}
+	out, ok := yolpNormalize(body)
+	if !ok {
+		writeErr(w, http.StatusBadGateway, "外部サービスでエラーが発生しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleMapsDirections(w http.ResponseWriter, r *http.Request) {
@@ -1882,6 +2042,8 @@ func main() {
 		aviationKey:    os.Getenv("AVIATIONSTACK_API_KEY"),
 		rapidKey:       os.Getenv("RAPIDAPI_KEY"),
 		navitimeBase:   envOr("NAVITIME_API_BASE", navitimeDefaultBase),
+		yahooAppID:     os.Getenv("YAHOO_APP_ID"),
+		yahooBase:      envOr("YAHOO_API_BASE", yahooDefaultBase),
 		proxyLimiter:   newRateLimiter(),
 		upstream:       &http.Client{Timeout: 10 * time.Second},
 		adminEmails:    adminEmails,

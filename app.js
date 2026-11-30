@@ -1,5 +1,5 @@
 'use strict';
-/* TabiLog v2.18 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.19 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps連携（サーバー経由） / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
@@ -112,7 +112,7 @@ try {
   account = JSON.parse(localStorage.getItem(USER_LS) || 'null');
 } catch (e) { authToken = ''; account = null; }
 let trips = [];              /* サーバーから取得した旅行（data を内包） */
-let appConfig = { googleEnabled: false, mapsEnabled: false, flightsEnabled: false, transitEnabled: false };
+let appConfig = { googleEnabled: false, mapsEnabled: false, flightsEnabled: false, transitEnabled: false, yahooEnabled: false };
 let membersCache = {};
 let state = { tab: 'home', tripId: null, day: null, sub: 'schedule' };
 let booted = false;
@@ -871,18 +871,23 @@ function renderPlanPacking(t) {
 
 /* ---------- 計画：見つける ---------- */
 function renderPlanDiscover(t) {
-  if (mapsEnabled()) {
+  if (placesEnabled()) {
+    const prov = placesProvider();
+    const note = prov === 'yahoo'
+      ? 'Yahoo!ローカルサーチで検索します。気になる場所はそのままこの旅行の予定に追加できます。'
+      : 'Google Places で検索します。気になる場所はそのままこの旅行の予定に追加できます。';
     let h = '<div class="card"><label class="f" style="margin-top:0">エリア・キーワード</label>' +
       '<input type="text" id="d-q" placeholder="例：京都 観光スポット">' +
       '<div class="ferr" id="err-dq"></div>' +
       '<button class="btn block" onclick="discoverPlacesSearch()">検索</button>' +
-      '<div class="progress-note">Google Places で検索します。気になる場所はそのままこの旅行の予定に追加できます。</div></div>';
+      '<div class="progress-note">' + note + '</div></div>';
     if (t.destination) {
       h += '<div class="progress-note" style="margin-bottom:2px">目的地「' + esc(t.destination) + '」から探す</div><div class="chips">' +
         ['観光スポット', 'グルメ', 'ホテル'].map(k => { const q = t.destination + ' ' + k; return '<button class="chip" data-q="' + esc(q) + '" onclick="discoverChip(this)">' + esc(q) + '</button>'; }).join('') + '</div>';
     }
     h += '<div id="d-results"></div>';
     h += candidatesHtml(t);
+    if (prov === 'yahoo') h += yahooCreditHtml();
     return h;
   }
   return '<div class="note-box">スポットは Googleマップで検索できます。気になる場所は下の候補リストに控えておくと、あとで予定に追加できます。</div>' +
@@ -1850,7 +1855,7 @@ function renderSettings() {
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.18<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理者画面（サーバー設定時）／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
+    '<div class="trip-meta">TabiLog v2.19<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索（Yahoo!ローカルサーチ／Google Places、サーバー設定時）・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理者画面（サーバー設定時）／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
     '<div style="margin-top:10px;font-size:13px"><a href="privacy" style="color:var(--accent-dark)">プライバシーポリシー</a></div></div>';
 }
 async function reloadFromServer() {
@@ -2449,10 +2454,24 @@ function openPrintView(tripId) {
 /* ---------- Google Maps Platform 連携（v2.12：サーバー側キー方式） ----------
    キーはサーバーの env にだけ置き、ブラウザは TabiLog サーバーのプロキシ経由で呼ぶ。
    有効かどうかは /api/config の mapsEnabled で判断する（キー自体はクライアントに渡らない）。
+   v2.19：スポット検索は Yahoo!ローカルサーチ（yahooEnabled）でも使えるようになった。
+   サーバーが結果を Google Places と同じ形に正規化して返すため、検索まわりの処理は共通。
+   検索可否は placesEnabled()、プロバイダの出し分けは placesProvider() で判断する。
    埋め込み地図（Maps JavaScript API）はブラウザ側へのキー露出が必須のため廃止し、
    Googleマップへのリンク（日程タブの「この日のルートを開く」等）で代替する。 */
 const GMAPS_KEY_LS = 'tabilog_gmaps_key'; /* v2.10 の旧キー掃除用に残す（boot で localStorage から削除） */
 function mapsEnabled() { return !!appConfig.mapsEnabled; }
+/* v2.19：スポット検索は Yahoo!ローカルサーチ（YOLP）も使える。サーバー側のプロバイダ切替と
+   同じ優先順位（Yahoo → Google）で、検索可否は placesEnabled() で判断する。
+   Directions（所要時間の自動取得）は Google 専用のまま mapsEnabled() で判断する。 */
+function yahooEnabled() { return !!appConfig.yahooEnabled; }
+function placesProvider() { return yahooEnabled() ? 'yahoo' : (mapsEnabled() ? 'google' : null); }
+function placesEnabled() { return placesProvider() !== null; }
+/* Yahoo!デベロッパーネットワークのクレジット表示（必須）。公式スニペットは改変禁止のため、
+   そのままの形で「見つける」画面の下部に置く */
+function yahooCreditHtml() {
+  return '<div><!-- Begin Yahoo! JAPAN Web Services Attribution Snippet --><span style="margin:15px 15px 15px 15px"><a href="https://developer.yahoo.co.jp/sitemap/">Webサービス by Yahoo! JAPAN</a></span><!-- End Yahoo! JAPAN Web Services Attribution Snippet --></div>';
+}
 /* サーバープロキシへの POST（認証付き）。失敗時は throw する */
 async function apiPostJSON(path, payload) {
   const res = await apiFetch(path, { method: 'POST', body: JSON.stringify(payload || {}) });
