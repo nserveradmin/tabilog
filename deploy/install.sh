@@ -7,7 +7,7 @@ id tabilog >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbi
 mkdir -p /opt/tabilog/web /var/lib/tabilog /etc/tabilog
 
 install -m 755 ./tabilog-server /opt/tabilog/tabilog-server
-cp ./web/index.html ./web/style.css ./web/app.js /opt/tabilog/web/
+cp ./web/* /opt/tabilog/web/
 chmod -R a+rX /opt/tabilog/web
 
 if [ ! -f /etc/tabilog/tabilog.env ]; then

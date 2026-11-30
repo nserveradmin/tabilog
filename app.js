@@ -1,5 +1,5 @@
 'use strict';
-/* TabiLog v2.15 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.16 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps連携（サーバー経由） / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
@@ -602,12 +602,14 @@ function renderHome() {
   }
   const rest = upcoming.filter(t => !next || t.id !== next.id);
   if (rest.length) {
-    h += '<h2 class="sec">これからの旅行</h2>';
+    h += '<h2 class="sec">これからの旅行</h2><div class="trip-grid">';
     rest.forEach(t => { h += tripCardHtml(t); });
+    h += '</div>';
   }
   if (past.length) {
-    h += '<h2 class="sec">終わった旅行</h2>';
+    h += '<h2 class="sec">終わった旅行</h2><div class="trip-grid">';
     past.forEach(t => { h += tripCardHtml(t); });
+    h += '</div>';
   }
   view.innerHTML = h;
 }
@@ -709,10 +711,13 @@ function renderPlan() {
   if (!editable) h += '<div class="note-box">この旅行は閲覧専用です。編集はできません。</div>';
   const subs = [['schedule', '日程'], ['costs', '費用・宿'], ['packing', '持ち物'], ['discover', '見つける']];
   h += '<div class="subtabs">' + subs.map(s => '<button class="subtab' + (state.sub === s[0] ? ' active' : '') + '" onclick="setPlanSub(\'' + s[0] + '\')">' + s[1] + '</button>').join('') + '</div>';
-  if (state.sub === 'costs') h += renderPlanCosts(t, editable);
-  else if (state.sub === 'packing') h += renderPlanPacking(t);
-  else if (state.sub === 'discover') h += renderPlanDiscover(t);
-  else h += renderPlanSchedule(t, editable);
+  let subHtml = '';
+  if (state.sub === 'costs') subHtml = renderPlanCosts(t, editable);
+  else if (state.sub === 'packing') subHtml = renderPlanPacking(t);
+  else if (state.sub === 'discover') subHtml = renderPlanDiscover(t);
+  else subHtml = renderPlanSchedule(t, editable);
+  /* サブタブ本文のラッパー（v2.16：PC レイアウトでサブタブごとに幅を変えるため） */
+  h += '<div class="plan-body plan-body--' + state.sub + '">' + subHtml + '</div>';
   view.innerHTML = h;
 }
 function togglePlanMenu() {
@@ -845,12 +850,14 @@ function renderPlanPacking(t) {
   const list = t.data.packing;
   const done = list.filter(p => p.checked).length;
   let h = '<div class="progress-note">' + done + ' / ' + list.length + ' 準備済み' + (pEditable ? '' : '（閲覧専用のため変更できません）') + '</div>';
+  h += '<div class="pack-grid">';
   list.forEach(p => {
     const sub = [p.category, p.memo].filter(x => x).join(' ・ ');
     h += '<div class="pack-item' + (p.checked ? ' done' : '') + '"><input type="checkbox"' + (p.checked ? ' checked' : '') + (pEditable ? '' : ' disabled') + ' onchange="togglePack(\'' + p.id + '\')">' +
       '<div class="nm">' + esc(p.name) + (sub ? '<div class="memo">' + esc(sub) + '</div>' : '') + '</div>' +
       (pEditable ? '<button class="icon-btn" aria-label="削除" onclick="askDeletePack(\'' + p.id + '\')">' + icon('x', 18) + '</button>' : '') + '</div>';
   });
+  h += '</div>';
   if (!list.length) h += '<div class="empty">持ち物はまだ登録されていません。' + (pEditable ? '<br>下のフォームから追加してください。' : '') + '</div>';
   if (pEditable) {
     h += '<div class="card"><label class="f" style="margin-top:0">持ち物を追加</label><input type="text" id="p-name" placeholder="例：充電器">' +
@@ -1839,7 +1846,7 @@ function renderSettings() {
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.15<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索・所要時間の自動取得（サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理者画面（サーバー設定時）／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）</div>' +
+    '<div class="trip-meta">TabiLog v2.16<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索・所要時間の自動取得（サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理者画面（サーバー設定時）／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）</div>' +
     '<div style="margin-top:10px;font-size:13px"><a href="privacy" style="color:var(--accent-dark)">プライバシーポリシー</a></div></div>';
 }
 async function reloadFromServer() {

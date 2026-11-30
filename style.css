@@ -291,3 +291,52 @@ a.maplink{color:var(--accent-dark);font-weight:600;text-decoration:none}
 .save-status .retry{color:#fff;font-weight:700;background:none;border:none;cursor:pointer;font-size:12px;padding:0;text-decoration:underline}
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(110px + env(safe-area-inset-bottom));z-index:60;background:var(--text);color:#fff;font-size:13.5px;line-height:1.55;border-radius:999px;padding:10px 18px;max-width:calc(100vw - 40px);text-align:center;box-shadow:0 4px 18px rgba(30,41,59,.22)}
 body.noauth .toast{bottom:26px}
+
+/* ----- PC レイアウト（v2.16、1024px 以上） -----
+   広い画面では下部の浮動ピル型タブバーを左サイドバーに切り替え、
+   コンテンツ幅を広げてカードを複数カラムに並べる。
+   1024px 未満（スマホ・タブレット縦）は従来レイアウトのまま一切変えない。 */
+@media (min-width:1024px){
+  :root{--side-w:236px}
+  body{padding-bottom:36px;padding-left:var(--side-w)}
+  body.noauth{padding-left:0;padding-bottom:24px}
+  .app-header{padding:14px 30px}
+  main{max-width:1120px;padding:22px 30px 8px}
+
+  /* タブバー → 左サイドバー（縦並び、アイコン＋ラベル、選択中はティールで強調）。
+     ヘッダー（z-index:40）の下に潜らせるため padding-top で先頭タブを逃がす */
+  .tabbar{left:0;right:auto;top:0;bottom:0;width:var(--side-w);max-width:none;margin:0;border-radius:0;flex-direction:column;justify-content:flex-start;align-items:stretch;gap:6px;padding:86px 14px 18px;box-shadow:2px 0 18px rgba(30,41,59,.08)}
+  .tab{flex:none;width:100%;flex-direction:row;align-items:center;justify-content:flex-start;gap:12px;padding:12px 14px;font-size:14px;border-radius:14px}
+  .tab-ico svg{width:23px;height:23px}
+
+  /* FAB・トースト・更新インジケータはサイドバーと重ならない位置に */
+  .fab{right:30px;bottom:30px}
+  .toast{bottom:34px}
+  .ptr{left:calc(50% + var(--side-w)/2)}
+
+  /* ホーム：旅行カードを複数カラムのグリッドに（.trip-grid はモバイルでは素の div） */
+  .trip-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+  .trip-grid .card{margin-bottom:0}
+  /* 「次の旅行」の大きなカードは横長に：左にカバー帯、右に本文 */
+  .cover-card-lg{display:flex;align-items:stretch}
+  .cover-card-lg .cover-band{flex:0 0 44%;height:auto;min-height:198px}
+  .cover-card-lg .cover-art{height:120px}
+  .cover-card-lg .cover-body{flex:1;display:flex;flex-direction:column;justify-content:center;padding:20px 22px}
+  .cover-card-lg .trip-name{font-size:21px}
+
+  /* 計画：日程タイムラインは読みやすい幅（最大760px）に保ち、他サブタブは全幅を使う */
+  .plan-body--schedule>*{max-width:760px}
+  /* 持ち物は2カラム（.pack-grid はモバイルでは素の div） */
+  .plan-body--packing .pack-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .plan-body--packing .pack-grid .pack-item{margin-bottom:0}
+
+  /* 管理画面の統計は4カラムに */
+  .admin-stats{grid-template-columns:repeat(4,1fr)}
+
+  /* モーダル：最大幅640px・中央配置は従来通り。余白とペア入力の間隔を広げる */
+  .modal{padding:26px 28px 32px}
+  .modal .row2{gap:14px}
+}
+@media (min-width:1440px){
+  .trip-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
