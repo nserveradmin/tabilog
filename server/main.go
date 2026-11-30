@@ -1524,6 +1524,17 @@ func main() {
 		w.Header().Set("Cache-Control", "no-cache")
 		http.ServeFile(w, r, "web/sw.js")
 	})
+	/* 紹介ページとプライバシーポリシー：ログイン不要の公開ページ（OAuth 同意画面の公開用 URL） */
+	mux.HandleFunc("GET /home", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		http.ServeFile(w, r, "web/home.html")
+	})
+	mux.HandleFunc("GET /privacy", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		http.ServeFile(w, r, "web/privacy.html")
+	})
 	mux.Handle("GET /", noCache(http.FileServer(http.Dir("web"))))
 
 	addr := envOr("LISTEN_ADDR", "127.0.0.1:18082")

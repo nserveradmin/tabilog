@@ -4,7 +4,7 @@
 
 仕様書は [docs/spec.md](docs/spec.md)（企画概要・要件定義・UI/UX設計・追加要件・DB設計・技術選定）。
 
-## 現在の実装（v2.14）
+## 現在の実装（v2.15）
 
 フロントエンドはフレームワークなしの HTML/CSS/JavaScript（SPA）。Go + SQLite の単一バイナリサーバー（`server/`）がアカウント・保存・共有を担う。v2.1 で通知・遅延時の調整提案・Googleログイン・航空便情報・運賃取得・おすすめチップを追加し、仕様書の機能はすべて実装済みとなった（OAuth の設定と再デプロイはユーザー作業として残る）。
 
@@ -27,6 +27,14 @@ v2.5 では画面構成を再編した（機能は不変、サーバー変更な
 - **ヘッダーのスリム化**：ワードマークのみにし、「次の旅行まで◯日」のメタ表示は廃止（日数はホームの「次の旅行」カードに一本化）
 - **設定**：Google Maps / Aviationstack の API キーは「高度な設定」の折りたたみ（既定は閉）の中へ移した
 - **旅行の作成モーダル簡素化**：新規作成時は「旅行名・日程・カバー」のみ表示し、目的地・予算・メモは編集時のみ表示する
+
+v2.15 では **ホームページとプライバシーポリシー** を追加した（Google の OAuth 同意画面を「本番環境に公開」するために必要な公開 URL を用意するのが目的）：
+
+- **ホームページ**（`home.html`）：TabiLog の紹介ページ。アプリアイコン、アプリ名、短い説明、主な機能（旅行計画表の作成、日程・費用・持ち物の管理、メンバーとの共有と割り勘、印刷して持っていける計画表、PWA 対応）、「アプリを開く」ボタン、プライバシーポリシーへのリンク、運営者連絡先を載せた。単体で完結する HTML（CSS インライン、app.js に依存しない）で、デザインはアプリに合わせた（ティール #15A3B8、白カード、背景 #F2F2F7、絵文字なし）
+- **プライバシーポリシー**（`privacy.html`）：運営者と連絡先（nserver.admin@gmail.com）、収集する情報（メールアドレス・表示名・ハッシュ化したパスワード、旅行計画の内容、共有メンバーの情報）、利用目的（サービスの提供のみ）、第三者への提供（原則として行わない）、外部サービスの利用（Google ログインの Google、運航情報の Aviationstack、地図リンク先の Google マップ、サーバー側キー有効時に限り場所検索・移動時間取得の内容が Google に送信されること、天気の Open-Meteo）、ブラウザ内保存（localStorage はログイン状態の保持用で、旅行データは保存しない）、アカウントとデータの削除（連絡先への連絡で本人確認のうえ削除。アプリ内に削除機能はない）、ポリシーの改定、制定日（2026年11月30日）を記載
+- **配信方法**：サーバーに `GET /home` と `GET /privacy` の明示ハンドラを追加し（manifest / sw.js と同じ方式、`text/html` で返す）、**ログインなしで誰でも開ける**。公開 URL は `https://nserver.taila9210d.ts.net/tabilog/home` と `https://nserver.taila9210d.ts.net/tabilog/privacy` で、この2つを OAuth 同意画面のホームページ URL とプライバシー ポリシー URL に登録する
+- **アプリ側の導線**：設定タブの「アプリ情報」カードにプライバシーポリシーへの小さなリンクを1つ追加した（導線は最小限）
+- **サービスワーカー**：キャッシュ名を `tabilog-shell-v2.15` に上げた
 
 v2.14 では **プルトゥリフレッシュ** と **管理者画面** を追加した：
 
@@ -190,11 +198,11 @@ v2.6 ではスマホ表示の細部を仕上げた（機能・サーバー変更
 ```bash
 cd server
 go build -o tabilog-server .
-mkdir -p web   # フロント一式（index.html / app.js / style.css / manifest.webmanifest / sw.js / icon-*.png）を配置する
+mkdir -p web   # フロント一式（index.html / app.js / style.css / manifest.webmanifest / sw.js / icon-*.png / home.html / privacy.html）を配置する
 JWT_SIGNING_KEY=<32文字以上のランダム文字列> DATABASE_PATH=/var/lib/tabilog/tabilog.db ./tabilog-server
 ```
 
-- API：`POST /api/auth/register`、`POST /api/auth/login`、`GET /api/auth/me`、`GET /api/config`（Googleログイン・Maps・航空便情報の有効可否。キー値は含まない）、`GET /auth/google/start`、`GET /auth/google/callback`、`GET/POST /api/trips`、`PUT/DELETE /api/trips/:id`、`GET/POST /api/trips/:id/members`、`PUT/DELETE /api/trips/:id/members/:userId`、`POST/GET /api/trips/:id/invite-links`、`DELETE /api/trips/:id/invite-links/:token`、`GET /api/invite-links/:token`、`POST /api/invite-links/:token/accept`、`POST /api/maps/places`・`POST /api/maps/directions`・`POST /api/maps/geocode`・`POST /api/flights/lookup`（いずれも認証必須の外部APIプロキシ）、`GET /api/admin/overview`・`GET /api/admin/users`・`POST /api/admin/users/:id/suspend`・`GET /api/admin/trips`（いずれも管理者専用）、`GET /health`
+- API：`POST /api/auth/register`、`POST /api/auth/login`、`GET /api/auth/me`、`GET /api/config`（Googleログイン・Maps・航空便情報の有効可否。キー値は含まない）、`GET /auth/google/start`、`GET /auth/google/callback`、`GET/POST /api/trips`、`PUT/DELETE /api/trips/:id`、`GET/POST /api/trips/:id/members`、`PUT/DELETE /api/trips/:id/members/:userId`、`POST/GET /api/trips/:id/invite-links`、`DELETE /api/trips/:id/invite-links/:token`、`GET /api/invite-links/:token`、`POST /api/invite-links/:token/accept`、`POST /api/maps/places`・`POST /api/maps/directions`・`POST /api/maps/geocode`・`POST /api/flights/lookup`（いずれも認証必須の外部APIプロキシ）、`GET /api/admin/overview`・`GET /api/admin/users`・`POST /api/admin/users/:id/suspend`・`GET /api/admin/trips`（いずれも管理者専用）、`GET /home`・`GET /privacy`（ログイン不要の公開ページ）、`GET /health`
 - レート制限（ログイン10回/分、登録5回/分、外部APIプロキシ30回/分、IP単位）、セキュリティヘッダー、JSONボディ上限12MB
 - 旅行の保存はヘッダー項目＋ `data` JSON（items/expenses/packing/accommodations）の一括保存で、更新時は `baseUpdatedAt` による楽観チェック（競合時は 409 でサーバー側コピーを返す）
 
@@ -213,8 +221,9 @@ JWT_SIGNING_KEY=<32文字以上のランダム文字列> DATABASE_PATH=/var/lib/
 機能の実装は完了しているが、有効化には以下が残っている：
 
 1. **Googleログイン用の OAuth クライアント**：Google Cloud で OAuth クライアント（Web）を作成し、リダイレクトURI に `https://nserver.taila9210d.ts.net/tabilog/auth/google/callback` を登録。サーバーの環境変数 `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` に設定する
-2. **再デプロイ**：v2.14 のバイナリとフロントを配置し直す（`sudo bash ~/tabilog-deploy/install.sh` を再実行。デプロイキットの中身を v2.14 に差し替えてから）
+2. **再デプロイ**：v2.15 のバイナリとフロントを配置し直す（`sudo bash ~/tabilog-deploy/install.sh` を再実行。デプロイキットの中身を v2.15 に差し替えてから）
 3. **Maps / 航空便情報の有効化（任意）**：上記 v2.12 の有効化手順の通り、`/etc/tabilog/tabilog.env` に `GOOGLE_MAPS_API_KEY` / `AVIATIONSTACK_API_KEY` を追記して再起動する。キーの発行自体はサーバー管理者の作業として残る
 4. **管理者の有効化（任意）**：上記 v2.14 の手順の通り、`/etc/tabilog/tabilog.env` に `ADMIN_EMAILS=...` を追記して再起動する
+5. **OAuth 同意画面の公開（任意）**：Google Cloud の OAuth 同意画面で、ホームページ URL に `https://nserver.taila9210d.ts.net/tabilog/home`、プライバシー ポリシー URL に `https://nserver.taila9210d.ts.net/tabilog/privacy` を登録し、アプリを「本番環境に公開」する（v2.15 で両ページを用意済み。公開しない場合はテストユーザーのみ Google ログイン可能）
 
 ※クライアント側の APIキー入力は v2.10 で廃止し、v2.12 でサーバー側キー方式に移行済み。キーは `/api/config` に含まれず外に出ない。埋め込み地図は廃止され、Googleマップへのリンクで代替している。
