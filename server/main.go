@@ -1,4 +1,4 @@
-// TabiLog サーバー v2.14
+// TabiLog サーバー v2.17
 // Go + SQLite 単一バイナリ。アカウント認証（JWT/bcrypt）、旅行の保存と共有（役割ベース権限）を提供する。
 // フロントエンドは ./web から静的配信し、/api/* を API として処理する（1プロセス構成）。
 package main
@@ -11,12 +11,14 @@ import (
 	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/smtp"
 	"net/url"
 	"os"
 	"strconv"
@@ -36,6 +38,12 @@ type Server struct {
 	publicBase     string
 	loginLimiter   *rateLimiter
 	regLimiter     *rateLimiter
+	forgotLimiter  *rateLimiter
+	smtpHost       string
+	smtpPort       int
+	smtpUser       string
+	smtpPass       string
+	smtpFrom       string
 	googleID       string
 	googleSecret   string
 	googleRedirect string
@@ -362,6 +370,163 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	}
 	u.IsAdmin = s.isAdminEmail(u.Email)
 	writeJSON(w, http.StatusOK, map[string]interface{}{"user": u})
+}
+
+/* ---------- パスワード再設定（v2.17） ----------
+   トークンは平文を保存せず SHA-256 ハッシュで持ち、有効期限30分・1回限り。
+   発行時にそのユーザーの未使用トークンはすべて無効化する。 */
+
+// resetURL は再設定ページの絶対 URL を組み立てる（メール本文・管理者への返却・ログ出力用）。
+func (s *Server) resetURL(token string) string {
+	base := strings.TrimSuffix(s.publicBase, "/")
+	if base == "" {
+		base = "https://nserver.taila9210d.ts.net/tabilog"
+	}
+	return base + "/reset?token=" + token
+}
+
+// issuePasswordReset は再設定トークンを発行し、平文トークンを返す（保存はハッシュのみ）。
+func (s *Server) issuePasswordReset(userID string) (string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	token := hex.EncodeToString(raw)
+	sum := sha256.Sum256([]byte(token))
+	now := time.Now().Unix()
+	if _, err := s.db.Exec(`UPDATE password_resets SET used_at=? WHERE user_id=? AND used_at=0`, now, userID); err != nil {
+		return "", err
+	}
+	if _, err := s.db.Exec(`INSERT INTO password_resets(id, user_id, token_hash, expires_at, used_at, created_at) VALUES(?,?,?,?,0,?)`,
+		randomID("pr_"), userID, hex.EncodeToString(sum[:]), now+30*60, now); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// deliverPasswordReset は再設定リンクを届ける。SMTP が設定されていればメール送信し、
+// 未設定ならサーバーログに1行出力する（運用者が journalctl で拾って本人へ手渡しする）。
+func (s *Server) deliverPasswordReset(email, nickname, token string) {
+	link := s.resetURL(token)
+	if s.smtpHost == "" || s.smtpFrom == "" {
+		log.Printf("password reset link for %s: %s", email, link)
+		return
+	}
+	subject := "=?UTF-8?B?" + base64.StdEncoding.EncodeToString([]byte("TabiLog パスワード再設定のご案内")) + "?="
+	body := nickname + " 様\r\n\r\n" +
+		"TabiLog のパスワード再設定を受け付けました。\r\n" +
+		"下記のリンクを開いて、新しいパスワードを設定してください（有効期限は30分です）。\r\n\r\n" +
+		link + "\r\n\r\n" +
+		"この手続きに心当たりがない場合は、このメールを無視してください。\r\n"
+	msg := "From: " + s.smtpFrom + "\r\n" +
+		"To: " + email + "\r\n" +
+		"Subject: " + subject + "\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: text/plain; charset=UTF-8\r\n\r\n" + body
+	var auth smtp.Auth
+	if s.smtpUser != "" {
+		auth = smtp.PlainAuth("", s.smtpUser, s.smtpPass, s.smtpHost)
+	}
+	addr := net.JoinHostPort(s.smtpHost, strconv.Itoa(s.smtpPort))
+	if err := smtp.SendMail(addr, auth, s.smtpFrom, []string{email}, []byte(msg)); err != nil {
+		/* 送信に失敗してもリンクを失わないよう、ログに残す */
+		log.Printf("password reset mail send failed for %s: %v (link: %s)", email, err, link)
+		return
+	}
+	log.Printf("password reset mail sent to %s", email)
+}
+
+// handleForgotPassword はアカウントの有無にかかわらず常に汎用メッセージで 200 を返す（列挙防止）。
+func (s *Server) handleForgotPassword(w http.ResponseWriter, r *http.Request) {
+	if !s.forgotLimiter.allow(clientIP(r), 5, time.Minute) {
+		writeErr(w, http.StatusTooManyRequests, "しばらく待ってから再度お試しください")
+		return
+	}
+	var req struct {
+		Email string `json:"email"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "リクエストが不正です")
+		return
+	}
+	email := strings.ToLower(strings.TrimSpace(req.Email))
+	var userID, nickname string
+	if err := s.db.QueryRow(`SELECT id, nickname FROM users WHERE email=?`, email).Scan(&userID, &nickname); err == nil {
+		if token, err := s.issuePasswordReset(userID); err == nil {
+			s.deliverPasswordReset(email, nickname, token)
+		} else {
+			log.Printf("password reset issue failed for %s: %v", email, err)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"message": "パスワード再設定用の案内を送信しました。メールをご確認ください。"})
+}
+
+func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
+	if !s.forgotLimiter.allow("reset:"+clientIP(r), 10, time.Minute) {
+		writeErr(w, http.StatusTooManyRequests, "しばらく待ってから再度お試しください")
+		return
+	}
+	var req struct {
+		Token    string `json:"token"`
+		Password string `json:"password"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "リクエストが不正です")
+		return
+	}
+	if n := len([]rune(req.Password)); n < 8 || n > 200 {
+		writeErr(w, http.StatusBadRequest, "パスワードは8文字以上200文字以内で入力してください")
+		return
+	}
+	genericErr := "リンクが無効か、有効期限が切れています。お手数ですが、もう一度お手続きください"
+	sum := sha256.Sum256([]byte(strings.TrimSpace(req.Token)))
+	var resetID, userID string
+	var expiresAt, usedAt int64
+	err := s.db.QueryRow(`SELECT id, user_id, expires_at, used_at FROM password_resets WHERE token_hash=?`,
+		hex.EncodeToString(sum[:])).Scan(&resetID, &userID, &expiresAt, &usedAt)
+	if err != nil || usedAt != 0 || time.Now().Unix() > expiresAt {
+		writeErr(w, http.StatusBadRequest, genericErr)
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if _, err := s.db.Exec(`UPDATE users SET password_hash=? WHERE id=?`, string(hash), userID); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	/* 使ったトークンと、そのユーザーの他の未使用トークンをすべて無効化する */
+	now := time.Now().Unix()
+	if _, err := s.db.Exec(`UPDATE password_resets SET used_at=? WHERE user_id=? AND used_at=0`, now, userID); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok"})
+}
+
+// handleAdminResetLink は管理者が対象ユーザーの再設定リンクを発行する（LINE 等で手渡す運用用）。
+func (s *Server) handleAdminResetLink(w http.ResponseWriter, r *http.Request) {
+	targetID := r.PathValue("id")
+	var email string
+	err := s.db.QueryRow(`SELECT email FROM users WHERE id=?`, targetID).Scan(&email)
+	if err == sql.ErrNoRows {
+		writeErr(w, http.StatusNotFound, "ユーザーが見つかりません")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	token, err := s.issuePasswordReset(targetID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"url": s.resetURL(token), "email": email, "expiresInMinutes": 30,
+	})
 }
 
 /* ---------- Google ログイン（環境変数が未設定なら無効） ---------- */
@@ -1432,6 +1597,16 @@ func main() {
 		revoked INTEGER NOT NULL DEFAULT 0
 	);
 	CREATE INDEX IF NOT EXISTS idx_invite_trip ON invite_links(trip_id);
+	CREATE TABLE IF NOT EXISTS password_resets(
+		id TEXT PRIMARY KEY,
+		user_id TEXT NOT NULL,
+		token_hash TEXT NOT NULL,
+		expires_at INTEGER NOT NULL,
+		used_at INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_password_resets_user ON password_resets(user_id);
+	CREATE INDEX IF NOT EXISTS idx_password_resets_hash ON password_resets(token_hash);
 	`
 	if _, err := db.Exec(schema); err != nil {
 		log.Fatal(err)
@@ -1467,11 +1642,23 @@ func main() {
 	}
 
 	s := &Server{
-		db:             db,
-		jwtKey:         []byte(jwtKey),
-		publicBase:     envOr("PUBLIC_BASE_URL", ""),
-		loginLimiter:   newRateLimiter(),
-		regLimiter:     newRateLimiter(),
+		db:            db,
+		jwtKey:        []byte(jwtKey),
+		publicBase:    envOr("PUBLIC_BASE_URL", ""),
+		loginLimiter:  newRateLimiter(),
+		regLimiter:    newRateLimiter(),
+		forgotLimiter: newRateLimiter(),
+		smtpHost:      os.Getenv("SMTP_HOST"),
+		smtpPort: func() int {
+			p, err := strconv.Atoi(envOr("SMTP_PORT", "587"))
+			if err != nil || p <= 0 {
+				return 587
+			}
+			return p
+		}(),
+		smtpUser:       os.Getenv("SMTP_USER"),
+		smtpPass:       os.Getenv("SMTP_PASS"),
+		smtpFrom:       os.Getenv("SMTP_FROM"),
 		googleID:       os.Getenv("GOOGLE_CLIENT_ID"),
 		googleSecret:   os.Getenv("GOOGLE_CLIENT_SECRET"),
 		googleRedirect: envOr("GOOGLE_REDIRECT_URL", "https://nserver.taila9210d.ts.net/tabilog/auth/google/callback"),
@@ -1488,6 +1675,8 @@ func main() {
 	})
 	mux.HandleFunc("POST /api/auth/register", s.handleRegister)
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
+	mux.HandleFunc("POST /api/auth/forgot-password", s.handleForgotPassword)
+	mux.HandleFunc("POST /api/auth/reset-password", s.handleResetPassword)
 	mux.HandleFunc("GET /api/auth/me", s.auth(s.handleMe))
 	mux.HandleFunc("GET /api/config", s.handleConfig)
 	mux.HandleFunc("GET /auth/google/start", s.handleGoogleStart)
@@ -1512,6 +1701,7 @@ func main() {
 	mux.HandleFunc("GET /api/admin/overview", s.auth(s.admin(s.handleAdminOverview)))
 	mux.HandleFunc("GET /api/admin/users", s.auth(s.admin(s.handleAdminUsers)))
 	mux.HandleFunc("POST /api/admin/users/{id}/suspend", s.auth(s.admin(s.handleAdminSuspend)))
+	mux.HandleFunc("POST /api/admin/users/{id}/reset-link", s.auth(s.admin(s.handleAdminResetLink)))
 	mux.HandleFunc("GET /api/admin/trips", s.auth(s.admin(s.handleAdminTrips)))
 	mux.HandleFunc("GET /manifest.webmanifest", func(w http.ResponseWriter, r *http.Request) {
 		/* FileServer の MIME 推定に頼らず、PWA 用の Content-Type を明示する */
@@ -1534,6 +1724,12 @@ func main() {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		http.ServeFile(w, r, "web/privacy.html")
+	})
+	/* パスワード再設定ページ：再設定リンク（?token=...）から開く、ログイン不要の単体ページ */
+	mux.HandleFunc("GET /reset", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		http.ServeFile(w, r, "web/reset.html")
 	})
 	mux.Handle("GET /", noCache(http.FileServer(http.Dir("web"))))
 

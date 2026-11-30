@@ -1,5 +1,5 @@
 'use strict';
-/* TabiLog v2.16 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.17 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps連携（サーバー経由） / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
@@ -1846,7 +1846,7 @@ function renderSettings() {
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.16<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索・所要時間の自動取得（サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理者画面（サーバー設定時）／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）</div>' +
+    '<div class="trip-meta">TabiLog v2.17<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索・所要時間の自動取得（サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理者画面（サーバー設定時）／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
     '<div style="margin-top:10px;font-size:13px"><a href="privacy" style="color:var(--accent-dark)">プライバシーポリシー</a></div></div>';
 }
 async function reloadFromServer() {
@@ -1919,6 +1919,7 @@ function paintAdmin(ov, users, trips) {
       (isSelf ? '<span class="tag">自分</span>' : '') + '</div>' +
       '<div class="em">' + esc(u.email || '') + '</div>' +
       '<div class="em">登録 ' + fmtDateTime(u.createdAt) + ' ・ 旅行 ' + (u.tripCount || 0) + '件</div></div>';
+    h += '<button class="btn ghost small" onclick="issueAdminResetLink(\'' + u.id + '\')">再設定リンク</button>';
     if (!isSelf && !u.isAdmin) {
       h += u.suspended
         ? '<button class="btn ghost small" onclick="askToggleSuspend(\'' + u.id + '\', false)">復帰</button>'
@@ -1936,6 +1937,20 @@ function paintAdmin(ov, users, trips) {
   });
   h += '</div>';
   body.innerHTML = h;
+}
+let adminResetUrl = '';
+async function issueAdminResetLink(userId) {
+  try {
+    const res = await apiFetch('/api/admin/users/' + encodeURIComponent(userId) + '/reset-link', { method: 'POST', body: JSON.stringify({}) });
+    const b = await res.json().catch(() => ({}));
+    if (!res.ok) { showToast(b.error || 'リンクを発行できませんでした', true); return; }
+    adminResetUrl = b.url || '';
+    openModal(modalHead('パスワード再設定リンク') +
+      '<div class="body-text"><p>' + esc(b.email || '') + ' 用の再設定リンクです。有効期限は30分で、1回だけ使えます。本人にだけ渡してください。</p></div>' +
+      '<input type="text" readonly value="' + esc(adminResetUrl) + '" onclick="this.select()" aria-label="再設定リンクのURL">' +
+      '<div class="actions"><button class="btn ghost" onclick="closeModal()">閉じる</button>' +
+      '<button class="btn" onclick="copyTextValue(adminResetUrl)">コピー</button></div>');
+  } catch (e) { showToast('サーバーに接続できませんでした', true); }
 }
 function askToggleSuspend(userId, suspend) {
   /* 対象ユーザーの表示名は現在の管理画面の行から引く（確認文用） */
@@ -2836,18 +2851,30 @@ function renderAuth(mode) {
   const fr = document.getElementById('fab-root'); if (fr) fr.innerHTML = '';
   if (mode) authMode = mode;
   const isLogin = authMode === 'login';
+  const isForgot = authMode === 'forgot';
   let h = '<div class="auth-wrap">' +
     '<img class="auth-logo" src="icon-192.png" alt="">' +
-    '<div class="page-title">' + (isLogin ? 'ログイン' : 'アカウント登録') + '</div>' +
-    '<p class="page-sub">TabiLog の利用にはログインが必要です。旅行データはアカウントに紐づいてサーバーに保存されます。</p>' +
-    '<div class="auth-tabs">' +
-    '<button class="auth-tab' + (isLogin ? ' active' : '') + '" onclick="switchAuthMode(\'login\')">ログイン</button>' +
-    '<button class="auth-tab' + (!isLogin ? ' active' : '') + '" onclick="switchAuthMode(\'register\')">新規登録</button></div>' +
-    '<div class="form-err" id="err-auth"></div>';
-  if (isLogin) {
+    '<div class="page-title">' + (isForgot ? 'パスワードの再設定' : (isLogin ? 'ログイン' : 'アカウント登録')) + '</div>' +
+    '<p class="page-sub">' + (isForgot
+      ? '登録したメールアドレスを入力してください。パスワード再設定用の案内をお送りします。'
+      : 'TabiLog の利用にはログインが必要です。旅行データはアカウントに紐づいてサーバーに保存されます。') + '</p>';
+  if (isForgot) {
+    h += '<div class="back-row"><button class="back-link" onclick="switchAuthMode(\'login\')">' + icon('chevL') + 'ログインに戻る</button></div>';
+  } else {
+    h += '<div class="auth-tabs">' +
+      '<button class="auth-tab' + (isLogin ? ' active' : '') + '" onclick="switchAuthMode(\'login\')">ログイン</button>' +
+      '<button class="auth-tab' + (!isLogin ? ' active' : '') + '" onclick="switchAuthMode(\'register\')">新規登録</button></div>';
+  }
+  h += '<div class="form-err" id="err-auth"></div>';
+  if (isForgot) {
+    h += '<label class="f">メールアドレス</label><input type="email" id="fg-email" autocomplete="email" value="' + esc(authEmailKeep) + '">' +
+      '<div class="progress-note" id="fg-done" style="display:none"></div>' +
+      '<button class="btn block" id="fg-btn" onclick="doForgotPassword()">再設定の案内を送る</button>';
+  } else if (isLogin) {
     h += '<label class="f">メールアドレス</label><input type="email" id="ac-email" autocomplete="email" value="' + esc(authEmailKeep) + '">' +
       '<label class="f">パスワード</label><input type="password" id="ac-pass" autocomplete="current-password">' +
       '<button class="btn block" id="ac-login-btn" onclick="doLogin()">ログイン</button>' +
+      '<div class="auth-sub-link"><a href="javascript:void(0)" onclick="switchAuthMode(\'forgot\')">パスワードを忘れた場合</a></div>' +
       (appConfig.googleEnabled ? '<a class="btn ghost block" style="text-decoration:none" href="' + serverBase() + '/auth/google/start">Googleでログイン</a>' : '');
   } else {
     h += '<label class="f">ニックネーム<span class="req">*</span></label><input type="text" id="rg-name" autocomplete="nickname">' +
@@ -2864,9 +2891,31 @@ function renderAuth(mode) {
   view.innerHTML = h;
 }
 function switchAuthMode(mode) {
-  const em = document.getElementById('ac-email') || document.getElementById('rg-email');
+  const em = document.getElementById('ac-email') || document.getElementById('rg-email') || document.getElementById('fg-email');
   if (em) authEmailKeep = em.value.trim();
   renderAuth(mode);
+}
+async function doForgotPassword() {
+  const email = val('fg-email');
+  setFormErr('err-auth', '');
+  if (!email) { setFormErr('err-auth', 'メールアドレスを入力してください'); return; }
+  if (!validEmail(email)) { setFormErr('err-auth', 'メールアドレスの形式が正しくありません'); return; }
+  const btn = document.getElementById('fg-btn');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiFetch('/api/auth/forgot-password', { method: 'POST', body: JSON.stringify({ email }) });
+    if (res.status === 429) { setFormErr('err-auth', 'しばらく待ってから再度お試しください'); if (btn) btn.disabled = false; return; }
+    /* アカウントの有無を明かさないよう、結果にかかわらず汎用の案内を表示する */
+    const done = document.getElementById('fg-done');
+    if (done) {
+      done.style.display = '';
+      done.textContent = '再設定用の案内を送信しました。管理者からリンクを受け取っている場合はそちらを開いてください。';
+    }
+    if (btn) btn.disabled = false;
+  } catch (e) {
+    setFormErr('err-auth', 'サーバーに接続できませんでした。通信環境を確認して、もう一度試してください');
+    if (btn) btn.disabled = false;
+  }
 }
 function showTerms() {
   openModal(modalHead('利用規約・プライバシーポリシー（簡易版）') +

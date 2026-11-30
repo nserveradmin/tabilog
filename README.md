@@ -4,7 +4,7 @@
 
 仕様書は [docs/spec.md](docs/spec.md)（企画概要・要件定義・UI/UX設計・追加要件・DB設計・技術選定）。
 
-## 現在の実装（v2.16）
+## 現在の実装（v2.17）
 
 フロントエンドはフレームワークなしの HTML/CSS/JavaScript（SPA）。Go + SQLite の単一バイナリサーバー（`server/`）がアカウント・保存・共有を担う。v2.1 で通知・遅延時の調整提案・Googleログイン・航空便情報・運賃取得・おすすめチップを追加し、仕様書の機能はすべて実装済みとなった（OAuth の設定と再デプロイはユーザー作業として残る）。
 
@@ -27,6 +27,15 @@ v2.5 では画面構成を再編した（機能は不変、サーバー変更な
 - **ヘッダーのスリム化**：ワードマークのみにし、「次の旅行まで◯日」のメタ表示は廃止（日数はホームの「次の旅行」カードに一本化）
 - **設定**：Google Maps / Aviationstack の API キーは「高度な設定」の折りたたみ（既定は閉）の中へ移した
 - **旅行の作成モーダル簡素化**：新規作成時は「旅行名・日程・カバー」のみ表示し、目的地・予算・メモは編集時のみ表示する
+
+v2.17 では **パスワード再設定（パスワードを忘れた場合）** を追加した（従来は再設定の手段がなく、パスワードを忘れるとログインできなくなっていた）：
+
+- **依頼フロー**：ログイン画面に「パスワードを忘れた場合」の導線を追加し、メールアドレスを入力して送る画面内フローを用意した。サーバーの `POST /api/auth/forgot-password` は、アカウントの有無にかかわらず常に 200 で汎用メッセージを返す（メールアドレスの列挙防止）。クライアント側も結果にかかわらず「再設定用の案内を送信しました。管理者からリンクを受け取っている場合はそちらを開いてください」と汎用表示にする。レート制限は IP あたり 5回/分
+- **トークン**：アカウントが存在する場合のみ、32バイト乱数のトークンを発行する。保存は SHA-256 ハッシュのみ（平文は保存しない）、有効期限は30分、発行時にそのユーザーの未使用トークンはすべて無効化する。保管先は新テーブル `password_resets`（user_id / token_hash / expires_at / used_at / created_at。`CREATE TABLE IF NOT EXISTS` の冪等マイグレーション）
+- **再設定ページ**：`GET /reset` で `reset.html` を返す（`/home`・`/privacy` と同じ明示ハンドラ方式、ログイン不要）。リンクは `https://nserver.taila9210d.ts.net/tabilog/reset?token=<平文トークン>` 形式。ページ内のフォームから `POST /api/auth/reset-password` を呼び、ハッシュ照合・期限・未使用を検証して、登録時と同じ規則（8〜200文字）で bcrypt ハッシュを更新する。成功時にそのユーザーの全トークンを無効化する（再利用不可）。失敗は汎用エラー
+- **送信経路**：環境変数 `SMTP_HOST` / `SMTP_PORT`（既定587）/ `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` が揃っていれば `net/smtp` で再設定メールを送る。**未設定なら、再設定リンクをサーバーログに1行出力する**（`password reset link for <メールアドレス>: <URL>` の形式。運用者は journal で拾える。下記の取得方法を参照）。メール送信に失敗した場合もリンクをログに残す
+- **管理者のリンク発行**：`POST /api/admin/users/:id/reset-link`（管理者専用）で対象ユーザーの再設定トークンを発行し、再設定 URL を JSON で返す。管理画面のユーザー行に「再設定リンク」ボタン（自分・他の管理者を含む全ユーザー分）を追加し、押すとリンクをモーダルで表示する（読み取り専用 input＋コピーボタン）。LINE 等で本人に手渡す運用を想定する。SMTP 未設定時の復旧は「管理者が Google ログイン等でログイン → 管理画面で自分のリンクを発行 → リンクから再設定」が基本経路になる
+- **サービスワーカー**：キャッシュ名を `tabilog-shell-v2.17` に上げた
 
 v2.16 では **レスポンシブ対応（画面幅に合わせた UI）** を追加した（サーバー変更なし。本人の発案「パソコン版はスペースを十分に使える分、サイズに合わせて UI を変える仕組みを取り入れる」による）：
 
@@ -203,18 +212,23 @@ v2.6 ではスマホ表示の細部を仕上げた（機能・サーバー変更
 | `GOOGLE_MAPS_API_KEY` | （空） | Google Maps Platform の API キー（サーバー専用、Places / Directions / Geocoding 用）。設定時のみスポット検索・所要時間の自動取得が有効になる。クライアントには渡らない |
 | `AVIATIONSTACK_API_KEY` | （空） | Aviationstack の API キー（サーバー専用）。設定時のみ航空便の運航情報取得が有効になる。クライアントには渡らない |
 | `ADMIN_EMAILS` | （空） | 管理者のメールアドレス（カンマ区切り、大文字小文字を区別しない）。登録ユーザーのうちここに載った人が管理者になり、設定タブから管理画面（ユーザー・旅行の一覧、アカウント停止／復帰）が使える |
+| `SMTP_HOST` | （空） | パスワード再設定メールの送信に使う SMTP サーバー。`SMTP_FROM` と両方設定された場合のみメール送信し、未設定なら再設定リンクをサーバーログに出力する |
+| `SMTP_PORT` | `587` | SMTP ポート |
+| `SMTP_USER` | （空） | SMTP 認証ユーザー（設定時のみ PLAIN 認証を使う） |
+| `SMTP_PASS` | （空） | SMTP 認証パスワード |
+| `SMTP_FROM` | （空） | 再設定メールの送信元アドレス |
 
 ### 起動方法
 
 ```bash
 cd server
 go build -o tabilog-server .
-mkdir -p web   # フロント一式（index.html / app.js / style.css / manifest.webmanifest / sw.js / icon-*.png / home.html / privacy.html）を配置する
+mkdir -p web   # フロント一式（index.html / app.js / style.css / manifest.webmanifest / sw.js / icon-*.png / home.html / privacy.html / reset.html）を配置する
 JWT_SIGNING_KEY=<32文字以上のランダム文字列> DATABASE_PATH=/var/lib/tabilog/tabilog.db ./tabilog-server
 ```
 
-- API：`POST /api/auth/register`、`POST /api/auth/login`、`GET /api/auth/me`、`GET /api/config`（Googleログイン・Maps・航空便情報の有効可否。キー値は含まない）、`GET /auth/google/start`、`GET /auth/google/callback`、`GET/POST /api/trips`、`PUT/DELETE /api/trips/:id`、`GET/POST /api/trips/:id/members`、`PUT/DELETE /api/trips/:id/members/:userId`、`POST/GET /api/trips/:id/invite-links`、`DELETE /api/trips/:id/invite-links/:token`、`GET /api/invite-links/:token`、`POST /api/invite-links/:token/accept`、`POST /api/maps/places`・`POST /api/maps/directions`・`POST /api/maps/geocode`・`POST /api/flights/lookup`（いずれも認証必須の外部APIプロキシ）、`GET /api/admin/overview`・`GET /api/admin/users`・`POST /api/admin/users/:id/suspend`・`GET /api/admin/trips`（いずれも管理者専用）、`GET /home`・`GET /privacy`（ログイン不要の公開ページ）、`GET /health`
-- レート制限（ログイン10回/分、登録5回/分、外部APIプロキシ30回/分、IP単位）、セキュリティヘッダー、JSONボディ上限12MB
+- API：`POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/forgot-password`（常に汎用応答で200）、`POST /api/auth/reset-password`、`GET /api/auth/me`、`GET /api/config`（Googleログイン・Maps・航空便情報の有効可否。キー値は含まない）、`GET /auth/google/start`、`GET /auth/google/callback`、`GET/POST /api/trips`、`PUT/DELETE /api/trips/:id`、`GET/POST /api/trips/:id/members`、`PUT/DELETE /api/trips/:id/members/:userId`、`POST/GET /api/trips/:id/invite-links`、`DELETE /api/trips/:id/invite-links/:token`、`GET /api/invite-links/:token`、`POST /api/invite-links/:token/accept`、`POST /api/maps/places`・`POST /api/maps/directions`・`POST /api/maps/geocode`・`POST /api/flights/lookup`（いずれも認証必須の外部APIプロキシ）、`GET /api/admin/overview`・`GET /api/admin/users`・`POST /api/admin/users/:id/suspend`・`POST /api/admin/users/:id/reset-link`・`GET /api/admin/trips`（いずれも管理者専用）、`GET /home`・`GET /privacy`・`GET /reset`（ログイン不要の公開ページ）、`GET /health`
+- レート制限（ログイン10回/分、登録5回/分、パスワード再設定の依頼5回/分・実行10回/分、外部APIプロキシ30回/分、IP単位）、セキュリティヘッダー、JSONボディ上限12MB
 - 旅行の保存はヘッダー項目＋ `data` JSON（items/expenses/packing/accommodations）の一括保存で、更新時は `baseUpdatedAt` による楽観チェック（競合時は 409 でサーバー側コピーを返す）
 
 ### デプロイ手順（残作業・ユーザー作業）
@@ -232,9 +246,10 @@ JWT_SIGNING_KEY=<32文字以上のランダム文字列> DATABASE_PATH=/var/lib/
 機能の実装は完了しているが、有効化には以下が残っている：
 
 1. **Googleログイン用の OAuth クライアント**：Google Cloud で OAuth クライアント（Web）を作成し、リダイレクトURI に `https://nserver.taila9210d.ts.net/tabilog/auth/google/callback` を登録。サーバーの環境変数 `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` に設定する
-2. **再デプロイ**：v2.15 のバイナリとフロントを配置し直す（`sudo bash ~/tabilog-deploy/install.sh` を再実行。デプロイキットの中身を v2.15 に差し替えてから）
+2. **再デプロイ**：v2.17 のバイナリとフロントを配置し直す（`sudo bash ~/tabilog-deploy/install.sh` を再実行。デプロイキットの中身を v2.17 に差し替えてから）
 3. **Maps / 航空便情報の有効化（任意）**：上記 v2.12 の有効化手順の通り、`/etc/tabilog/tabilog.env` に `GOOGLE_MAPS_API_KEY` / `AVIATIONSTACK_API_KEY` を追記して再起動する。キーの発行自体はサーバー管理者の作業として残る
 4. **管理者の有効化（任意）**：上記 v2.14 の手順の通り、`/etc/tabilog/tabilog.env` に `ADMIN_EMAILS=...` を追記して再起動する
 5. **OAuth 同意画面の公開（任意）**：Google Cloud の OAuth 同意画面で、ホームページ URL に `https://nserver.taila9210d.ts.net/tabilog/home`、プライバシー ポリシー URL に `https://nserver.taila9210d.ts.net/tabilog/privacy` を登録し、アプリを「本番環境に公開」する（v2.15 で両ページを用意済み。公開しない場合はテストユーザーのみ Google ログイン可能）
+6. **パスワード再設定メールの SMTP 設定（任意）**：`/etc/tabilog/tabilog.env` に `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` を追記して再起動すると、再設定リンクがメールで届くようになる。**未設定のままでも再設定は可能**で、その場合リンクはサーバーログに出力される。取得方法は `journalctl -u tabilog.service -n 200 | grep "password reset link"`（行の形式は `password reset link for <メールアドレス>: <URL>`）。また、管理画面の「再設定リンク」ボタンからも発行でき、そちらは SMTP 設定に依存しない
 
 ※クライアント側の APIキー入力は v2.10 で廃止し、v2.12 でサーバー側キー方式に移行済み。キーは `/api/config` に含まれず外に出ない。埋め込み地図は廃止され、Googleマップへのリンクで代替している。

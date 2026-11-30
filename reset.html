@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>パスワード再設定 - TabiLog</title>
+<meta name="description" content="TabiLog のパスワード再設定ページです。">
+<link rel="icon" href="favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
+<meta name="theme-color" content="#15A3B8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Hiragino Kaku Gothic ProN", "Hiragino Sans",
+      "Noto Sans JP", "Yu Gothic UI", sans-serif;
+    background: #F2F2F7; color: #1C1C22; line-height: 1.7;
+    -webkit-font-smoothing: antialiased;
+  }
+  .hero {
+    background: #15A3B8; color: #fff; text-align: center;
+    padding: 40px 20px 32px;
+  }
+  .hero img {
+    width: 72px; height: 72px; border-radius: 18px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, .25);
+  }
+  .hero h1 { font-size: 24px; font-weight: 700; margin-top: 14px; letter-spacing: .02em; }
+  .hero p { font-size: 14px; opacity: .92; margin-top: 6px; }
+  .wrap { max-width: 640px; margin: 0 auto; padding: 20px 16px 40px; }
+  .card {
+    background: #fff; border-radius: 18px; padding: 22px 20px;
+    box-shadow: 0 2px 10px rgba(20, 30, 40, .06); margin-bottom: 16px;
+  }
+  .card h2 { font-size: 17px; font-weight: 700; margin-bottom: 10px; }
+  .card p { font-size: 14.5px; color: #3A3A42; }
+  label.f {
+    display: block; font-size: 13.5px; font-weight: 600; color: #3A3A42;
+    margin: 14px 0 6px;
+  }
+  label.f .hint { font-weight: 400; color: #6E6E78; font-size: 12.5px; }
+  input[type="password"] {
+    width: 100%; font-size: 16px; padding: 11px 12px;
+    border: 1px solid #D9D9E0; border-radius: 10px; background: #fff; color: #1C1C22;
+  }
+  input[type="password"]:focus { outline: 2px solid #15A3B8; outline-offset: 0; border-color: #15A3B8; }
+  .msg { font-size: 14px; margin-top: 14px; display: none; }
+  .msg.err { color: #C0392B; }
+  .msg.ok { color: #0E7E93; }
+  .btn {
+    display: inline-block; background: #15A3B8; color: #fff; text-decoration: none;
+    font-size: 16px; font-weight: 600; padding: 13px 42px; border-radius: 999px;
+    box-shadow: 0 4px 14px rgba(21, 163, 184, .35);
+    border: none; cursor: pointer; font-family: inherit;
+  }
+  .btn:active { background: #0E7E93; }
+  .btn:disabled { opacity: .55; cursor: default; }
+  .btn.block { display: block; width: 100%; margin-top: 20px; }
+  .cta { text-align: center; }
+  footer { text-align: center; font-size: 13px; color: #6E6E78; padding: 4px 16px 12px; }
+  footer a { color: #0E7E93; }
+</style>
+</head>
+<body>
+  <div class="hero">
+    <img src="icon-512.png" alt="TabiLog のアイコン">
+    <h1>パスワード再設定</h1>
+    <p>新しいパスワードを設定してください。</p>
+  </div>
+
+  <div class="wrap">
+    <div class="card" id="form-card">
+      <h2>新しいパスワード</h2>
+      <p>再設定リンクの有効期限は30分です。期限が切れた場合は、お手数ですがもう一度お手続きください。</p>
+      <form id="reset-form" novalidate>
+        <label class="f" for="pw1">新しいパスワード <span class="hint">8文字以上</span></label>
+        <input type="password" id="pw1" autocomplete="new-password">
+        <label class="f" for="pw2">新しいパスワード（確認）</label>
+        <input type="password" id="pw2" autocomplete="new-password">
+        <div class="msg err" id="msg-err"></div>
+        <button type="submit" class="btn block" id="submit-btn">パスワードを設定する</button>
+      </form>
+    </div>
+
+    <div class="card cta" id="done-card" style="display:none">
+      <h2>設定しました</h2>
+      <p>新しいパスワードでログインしてください。</p>
+      <div class="msg ok" id="msg-ok" style="display:block"></div>
+      <p style="margin-top:16px"><a class="btn" href="./">ログイン画面へ</a></p>
+    </div>
+  </div>
+
+  <footer>
+    <a href="home">TabiLog について</a> ・ <a href="privacy">プライバシーポリシー</a>
+  </footer>
+
+<script>
+(function () {
+  var token = new URLSearchParams(location.search).get('token') || '';
+  var form = document.getElementById('reset-form');
+  var errBox = document.getElementById('msg-err');
+  var btn = document.getElementById('submit-btn');
+  function showErr(msg) {
+    errBox.textContent = msg || '';
+    errBox.style.display = msg ? 'block' : 'none';
+  }
+  if (!token) {
+    showErr('再設定リンクが正しくありません。届いたリンクをそのまま開いてください。');
+    btn.disabled = true;
+  }
+  form.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    showErr('');
+    var pw1 = document.getElementById('pw1').value;
+    var pw2 = document.getElementById('pw2').value;
+    if (!token) { showErr('再設定リンクが正しくありません。届いたリンクをそのまま開いてください。'); return; }
+    if (pw1.length < 8) { showErr('パスワードは8文字以上で入力してください。'); return; }
+    if (pw1 !== pw2) { showErr('確認用のパスワードが一致しません。'); return; }
+    btn.disabled = true;
+    fetch('api/auth/reset-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: token, password: pw1 })
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (body) { return { ok: res.ok, body: body }; });
+    }).then(function (r) {
+      if (!r.ok) {
+        showErr(r.body.error || '再設定できませんでした。リンクの有効期限が切れている場合は、もう一度お手続きください。');
+        btn.disabled = false;
+        return;
+      }
+      document.getElementById('form-card').style.display = 'none';
+      document.getElementById('done-card').style.display = '';
+    }).catch(function () {
+      showErr('サーバーに接続できませんでした。通信環境を確認して、もう一度試してください。');
+      btn.disabled = false;
+    });
+  });
+})();
+</script>
+</body>
+</html>

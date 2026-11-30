@@ -228,6 +228,8 @@ a.maplink{color:var(--accent-dark);font-weight:600;text-decoration:none}
 .auth-tabs{display:flex;gap:22px;border-bottom:1px solid #E2E2E9;margin-bottom:6px}
 .auth-tab{background:none;border:none;font-size:15px;font-weight:600;color:var(--sub);padding:10px 2px;cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px}
 .auth-tab.active{color:var(--accent-dark);border-bottom-color:var(--accent)}
+.auth-sub-link{text-align:center;margin:12px 0 2px}
+.auth-sub-link a{color:var(--accent-dark);font-size:13.5px;font-weight:600;text-decoration:none}
 .member-row{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
 .member-row:last-child{border-bottom:none}
 .member-row .who{flex:1;min-width:0}
