@@ -1,5 +1,5 @@
 'use strict';
-/* TabiLog v2.13 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.14 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps連携（サーバー経由） / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
@@ -551,6 +551,7 @@ function render() {
   if (state.tab === 'home') renderHome();
   else if (state.tab === 'plan') renderPlan();
   else if (state.tab === 'settings') renderSettings();
+  else if (state.tab === 'admin') renderAdmin();
   window.scrollTo(0, 0);
 }
 function roleTags(t) {
@@ -1828,6 +1829,9 @@ function renderSettings() {
     '<div class="card"><h2 class="sec" style="margin-top:0">アカウント</h2>' +
     '<div class="trip-meta">' + esc(account ? account.nickname : '') + '（' + esc(account ? account.email : '') + '）</div>' +
     '<div class="seg-btns"><button class="btn ghost" onclick="reloadFromServer()">再読み込み</button><button class="btn danger-text" onclick="askLogout()">ログアウト</button></div></div>' +
+    ((account && account.isAdmin) ? '<div class="card"><h2 class="sec" style="margin-top:0">管理者</h2>' +
+      '<div class="trip-meta">ユーザーと旅行の一覧確認、アカウントの停止・復帰ができます。</div>' +
+      '<button class="btn ghost block" onclick="openAdmin()">管理画面を開く</button></div>' : '') +
     notifyCardHtml() +
     '<div class="card"><h2 class="sec" style="margin-top:0">データ管理</h2>' +
     '<div class="trip-meta">旅行データはサーバーに保存されています。エクスポートは現在のサーバーデータから生成します。インポートした旅行は新しい旅行として追加されます。</div>' +
@@ -1835,7 +1839,7 @@ function renderSettings() {
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.13<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索・所要時間の自動取得（サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）</div></div>';
+    '<div class="trip-meta">TabiLog v2.14<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索・所要時間の自動取得（サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理者画面（サーバー設定時）／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）</div></div>';
 }
 async function reloadFromServer() {
   try {
@@ -1853,6 +1857,97 @@ function askLogout() {
     onOk: () => { clearAuth(); setSaveState('idle'); state.tripId = null; renderAuth('login'); }
   });
 }
+/* ---------- 管理画面（v2.14、isAdmin のときだけ設定から開ける） ---------- */
+function openAdmin() { state.tab = 'admin'; render(); }
+function backToSettings() { state.tab = 'settings'; render(); }
+function fmtDateTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts * 1000);
+  return d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate();
+}
+function renderAdmin() {
+  view.innerHTML = '<div class="back-row"><button class="back-link" onclick="backToSettings()">' + icon('chevL', 18) + '設定に戻る</button></div>' +
+    '<div class="page-title">管理画面</div>' +
+    '<div id="admin-body"><div class="loading-wrap">読み込み中</div></div>';
+  loadAdmin();
+}
+async function loadAdmin() {
+  const body = document.getElementById('admin-body');
+  if (!body) return;
+  try {
+    const rs = await Promise.all([apiFetch('/api/admin/overview'), apiFetch('/api/admin/users'), apiFetch('/api/admin/trips')]);
+    if (rs.some(r => r.status === 403)) {
+      showToast('管理者のみ利用できます', true);
+      backToSettings();
+      return;
+    }
+    if (rs.some(r => !r.ok)) throw new Error('admin fetch failed');
+    const ov = await rs[0].json();
+    const us = await rs[1].json();
+    const tr = await rs[2].json();
+    paintAdmin(ov, us.users || [], tr.trips || []);
+  } catch (e) {
+    const b = document.getElementById('admin-body');
+    if (b) b.innerHTML = '<div class="empty">読み込めませんでした。通信環境を確認してください。<br><button class="btn" onclick="loadAdmin()">再試行</button></div>';
+  }
+}
+function paintAdmin(ov, users, trips) {
+  const body = document.getElementById('admin-body');
+  if (!body) return;
+  let h = '<div class="card"><h2 class="sec" style="margin-top:0">概要</h2><div class="admin-stats">' +
+    '<div class="stat"><div class="stat-num">' + (ov.users || 0) + '</div><div class="stat-label">ユーザー</div></div>' +
+    '<div class="stat"><div class="stat-num">' + (ov.trips || 0) + '</div><div class="stat-label">旅行</div></div>' +
+    '<div class="stat"><div class="stat-num">' + (ov.members || 0) + '</div><div class="stat-label">共有メンバー</div></div>' +
+    '<div class="stat"><div class="stat-num">' + (ov.suspendedUsers || 0) + '</div><div class="stat-label">停止中ユーザー</div></div>' +
+    '</div></div>';
+  h += '<div class="card"><h2 class="sec" style="margin-top:0">ユーザー<span class="count-badge">' + users.length + '人</span></h2>';
+  if (!users.length) h += '<div class="trip-meta">ユーザーがいません。</div>';
+  users.forEach(u => {
+    const isSelf = account && u.id === account.id;
+    h += '<div class="member-row"><div class="who">' +
+      '<div class="nm">' + esc(u.name || '') +
+      (u.suspended ? '<span class="tag stop">停止中</span>' : '') +
+      (u.isAdmin ? '<span class="tag">管理者</span>' : '') +
+      (isSelf ? '<span class="tag">自分</span>' : '') + '</div>' +
+      '<div class="em">' + esc(u.email || '') + '</div>' +
+      '<div class="em">登録 ' + fmtDateTime(u.createdAt) + ' ・ 旅行 ' + (u.tripCount || 0) + '件</div></div>';
+    if (!isSelf && !u.isAdmin) {
+      h += u.suspended
+        ? '<button class="btn ghost small" onclick="askToggleSuspend(\'' + u.id + '\', false)">復帰</button>'
+        : '<button class="btn ghost small danger-text" onclick="askToggleSuspend(\'' + u.id + '\', true)">停止</button>';
+    }
+    h += '</div>';
+  });
+  h += '</div>';
+  h += '<div class="card"><h2 class="sec" style="margin-top:0">旅行<span class="count-badge">' + trips.length + '件</span></h2>';
+  if (!trips.length) h += '<div class="trip-meta">旅行がありません。</div>';
+  trips.forEach(t => {
+    h += '<div class="member-row"><div class="who">' +
+      '<div class="nm">' + esc(t.title || '無題の旅行') + '</div>' +
+      '<div class="em">' + esc(t.ownerEmail || '') + ' ・ メンバー ' + (t.memberCount || 0) + '人 ・ 更新 ' + fmtDateTime(t.updatedAt) + '</div></div></div>';
+  });
+  h += '</div>';
+  body.innerHTML = h;
+}
+function askToggleSuspend(userId, suspend) {
+  /* 対象ユーザーの表示名は現在の管理画面の行から引く（確認文用） */
+  confirmModal({
+    title: suspend ? 'アカウントを停止' : 'アカウントを復帰',
+    okLabel: suspend ? '停止する' : '復帰する',
+    danger: suspend,
+    body: suspend
+      ? 'このユーザーはログインも API の利用もできなくなります。旅行データは削除されません。'
+      : 'このユーザーが再びログインして利用できるようになります。',
+    onOk: async () => {
+      const res = await apiFetch('/api/admin/users/' + encodeURIComponent(userId) + '/suspend', { method: 'POST', body: JSON.stringify({ suspended: suspend }) });
+      const b = await res.json().catch(() => ({}));
+      if (!res.ok) { showToast(b.error || '操作できませんでした', true); return; }
+      showToast(suspend ? 'アカウントを停止しました' : 'アカウントを復帰しました');
+      if (state.tab === 'admin') loadAdmin();
+    }
+  });
+}
+
 function exportData() {
   const out = {
     app: 'tabilog', version: 2, exportedAt: new Date().toISOString(),
@@ -2856,6 +2951,93 @@ function renderBootError() {
   const fr = document.getElementById('fab-root'); if (fr) fr.innerHTML = '';
   view.innerHTML = '<div class="empty" style="padding-top:70px">サーバーに接続できませんでした。<br>通信環境を確認してください。<br><button class="btn" onclick="boot()">再試行</button></div>';
 }
+/* ---------- プルトゥリフレッシュ（v2.14） ----------
+   発動条件：縦スクロールが最上部（scrollY=0）のときだけ。モーダル表示中・
+   横スクロール要素（.day-tools / .chips 等）の上では発動しない。
+   更新内容：ページ再読み込みではなく、/api/config と旅行一覧を再取得して再描画する。
+   認証画面（未ログイン）では location.reload() する。 */
+const PTR_THRESHOLD = 72;
+let ptrStartY = null, ptrPull = 0, ptrActive = false, ptrBusy = false, ptrMode = '';
+function ptrIsModalOpen() { const m = document.getElementById('modal-root'); return !!(m && m.firstChild); }
+function ptrPaint(mode) {
+  const el = document.getElementById('ptr');
+  if (!el) return;
+  el.style.display = '';
+  el.classList.remove('anim');
+  const ready = ptrPull >= PTR_THRESHOLD;
+  el.style.transform = 'translate(-50%, ' + Math.round(Math.max(ptrPull * 0.55 - 12, -12)) + 'px)';
+  el.style.opacity = String(Math.min(Math.max(ptrPull / PTR_THRESHOLD, 0), 1));
+  el.classList.toggle('ready', ready && mode === 'pull');
+  if (mode !== ptrMode) {
+    ptrMode = mode;
+    const ico = el.querySelector('.ptr-ico');
+    const label = el.querySelector('.ptr-label');
+    if (ico) ico.innerHTML = mode === 'spin' ? '<span class="ptr-spinner"></span>' : icon('chevD', 16);
+    if (label) label.textContent = mode === 'spin' ? '更新中' : '引っ張って更新';
+  }
+  if (mode === 'pull') {
+    const label = el.querySelector('.ptr-label');
+    if (label) label.textContent = ready ? '離して更新' : '引っ張って更新';
+  }
+}
+function ptrReset() {
+  ptrPull = 0; ptrActive = false; ptrMode = '';
+  const el = document.getElementById('ptr');
+  if (!el) return;
+  el.classList.add('anim');
+  el.style.transform = 'translate(-50%, -12px)';
+  el.style.opacity = '0';
+  setTimeout(() => { if (!ptrActive && !ptrBusy) el.style.display = 'none'; }, 260);
+}
+async function ptrRefresh() {
+  ptrBusy = true;
+  ptrPull = PTR_THRESHOLD;
+  ptrPaint('spin');
+  try {
+    if (!account) { location.reload(); return; }
+    await loadAppConfig();
+    await fetchTrips();
+    render();
+    showToast('最新の内容を読み込みました');
+  } catch (e) {
+    showToast('更新できませんでした。通信環境を確認してください', true);
+  } finally {
+    ptrBusy = false;
+    ptrReset();
+  }
+}
+function initPullToRefresh() {
+  if (!document.getElementById('ptr')) return;
+  document.addEventListener('touchstart', (e) => {
+    ptrStartY = null;
+    if (ptrBusy || ptrIsModalOpen()) return;
+    if (e.touches.length !== 1) return;
+    if (window.scrollY > 0) return;
+    const t = e.target;
+    if (t && t.closest && t.closest('.day-tools, .chips, .cover-swatches, .plan-menu, input, textarea, select')) return;
+    ptrStartY = e.touches[0].clientY;
+    ptrPull = 0; ptrActive = false;
+  }, { passive: true });
+  document.addEventListener('touchmove', (e) => {
+    if (ptrStartY == null || ptrBusy) return;
+    if (window.scrollY > 0) { ptrStartY = null; if (ptrActive) ptrReset(); return; }
+    const dy = e.touches[0].clientY - ptrStartY;
+    if (dy <= 0) { if (ptrActive) ptrReset(); ptrStartY = null; return; }
+    ptrActive = true;
+    ptrPull = Math.min(dy * 0.5, 120);
+    if (e.cancelable) e.preventDefault();
+    ptrPaint('pull');
+  }, { passive: false });
+  const end = () => {
+    if (ptrStartY == null) return;
+    ptrStartY = null;
+    if (ptrActive && ptrPull >= PTR_THRESHOLD) ptrRefresh();
+    else if (ptrActive) ptrReset();
+  };
+  document.addEventListener('touchend', end);
+  document.addEventListener('touchcancel', end);
+}
+
 function loadAppConfig() {
   return apiFetch('/api/config').then(r => (r.ok ? r.json() : null)).then(c => { if (c) appConfig = c; }).catch(() => { /* ignore */ });
 }
@@ -2879,6 +3061,7 @@ async function handleGoogleTokenFromHash() {
   return true;
 }
 async function boot() {
+  initPullToRefresh();
   /* PWA：サービスワーカーを登録する（失敗しても通常の動作に影響しない） */
   if ('serviceWorker' in navigator) {
     try { navigator.serviceWorker.register('sw.js').catch(() => { /* ignore */ }); } catch (e) { /* ignore */ }
@@ -2896,6 +3079,12 @@ async function boot() {
   try {
     const r = await apiFetch('/api/auth/me');
     if (r.status === 401) { renderAuth('login'); return; }
+    if (r.status === 403) {
+      clearAuth();
+      renderAuth('login');
+      showToast('アカウントが停止されています', true);
+      return;
+    }
     if (!r.ok) throw new Error('me failed');
     const body = await r.json().catch(() => ({}));
     if (body.user) { account = body.user; try { localStorage.setItem(USER_LS, JSON.stringify(body.user)); } catch (e) { /* ignore */ } }

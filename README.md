@@ -4,7 +4,7 @@
 
 仕様書は [docs/spec.md](docs/spec.md)（企画概要・要件定義・UI/UX設計・追加要件・DB設計・技術選定）。
 
-## 現在の実装（v2.13）
+## 現在の実装（v2.14）
 
 フロントエンドはフレームワークなしの HTML/CSS/JavaScript（SPA）。Go + SQLite の単一バイナリサーバー（`server/`）がアカウント・保存・共有を担う。v2.1 で通知・遅延時の調整提案・Googleログイン・航空便情報・運賃取得・おすすめチップを追加し、仕様書の機能はすべて実装済みとなった（OAuth の設定と再デプロイはユーザー作業として残る）。
 
@@ -27,6 +27,16 @@ v2.5 では画面構成を再編した（機能は不変、サーバー変更な
 - **ヘッダーのスリム化**：ワードマークのみにし、「次の旅行まで◯日」のメタ表示は廃止（日数はホームの「次の旅行」カードに一本化）
 - **設定**：Google Maps / Aviationstack の API キーは「高度な設定」の折りたたみ（既定は閉）の中へ移した
 - **旅行の作成モーダル簡素化**：新規作成時は「旅行名・日程・カバー」のみ表示し、目的地・予算・メモは編集時のみ表示する
+
+v2.14 では **プルトゥリフレッシュ** と **管理者画面** を追加した：
+
+- **プルトゥリフレッシュ**：画面最上部までスクロールした状態で下に引っ張ると、ヘッダー下に更新インジケータ（ティールの矢印／スピナー、絵文字なし）が出て、閾値（72px）を超えて離すと更新する。更新はページ全体のリロードではなく、旅行一覧と `/api/config` の再取得＋現在の画面の再描画（認証画面でのみ `location.reload()`）。発動条件は「縦スクロールが最上部」のときだけに限定し、モーダル表示中・横スクロール要素（日ごとの操作ボタンや日付チップ等）の上では発動しない。ブラウザ標準のオーバースクロール更新とは `overscroll-behavior-y: none` で競合を避けている
+- **管理者の判定**：サーバーの env `ADMIN_EMAILS`（カンマ区切り、大文字小文字を区別しない）に登録されたメールアドレスのユーザーが管理者になる。`GET /api/auth/me` の応答（およびログイン・登録の応答）の `user.isAdmin` でクライアントに知らせる
+- **アカウント停止**：`users` テーブルに `suspended` カラムを追加（起動時に PRAGMA で確認し、無ければ追加する冪等移行）。停止中のユーザーはログインが 403 になり、発行済みトークンでも API 認証で 403（文言は「アカウントが停止されています」）。Google ログインでも同様に止める
+- **管理者専用 API**（非管理者は 403）：`GET /api/admin/overview`（ユーザー数／旅行数／共有メンバー総数／停止中ユーザー数）、`GET /api/admin/users`（id・メール・名前・登録日・停止状態・管理者かどうか・旅行数（所有＋参加））、`POST /api/admin/users/:id/suspend`（`{suspended: true|false}`。自分自身と他の管理者は停止できない＝400）、`GET /api/admin/trips`（タイトル・所有者メール・メンバー数・更新日）
+- **管理画面（クライアント）**：設定タブに管理者だけ「管理者」カード（導線）が出る。管理画面は独立ページで、概要の統計、ユーザー一覧（停止／復帰ボタン＋確認モーダル。自分と管理者にはボタンを出さない）、旅行一覧を表示する。デザインは既存の言語（白カード・ティール・線画アイコン）に合わせた
+- **サービスワーカー**：キャッシュ名を `tabilog-shell-v2.14` に上げた
+- **管理者の有効化手順**（サーバー管理者の作業）：`/etc/tabilog/tabilog.env` に `ADMIN_EMAILS=you@example.com`（複数人はカンマ区切り）を追記してサービスを再起動する。それだけで対象ユーザーが管理者になり、設定タブに管理者カードが出る
 
 v2.13 では **本アイコンを組み込んだ**（本人が作成したアイコン画像を採用。サーバー変更なし）：
 
@@ -173,6 +183,7 @@ v2.6 ではスマホ表示の細部を仕上げた（機能・サーバー変更
 | `GOOGLE_REDIRECT_URL` | `https://nserver.taila9210d.ts.net/tabilog/auth/google/callback` | Google 側に登録するリダイレクトURI（サーバーはパス部分 `/auth/google/callback` で受ける） |
 | `GOOGLE_MAPS_API_KEY` | （空） | Google Maps Platform の API キー（サーバー専用、Places / Directions / Geocoding 用）。設定時のみスポット検索・所要時間の自動取得が有効になる。クライアントには渡らない |
 | `AVIATIONSTACK_API_KEY` | （空） | Aviationstack の API キー（サーバー専用）。設定時のみ航空便の運航情報取得が有効になる。クライアントには渡らない |
+| `ADMIN_EMAILS` | （空） | 管理者のメールアドレス（カンマ区切り、大文字小文字を区別しない）。登録ユーザーのうちここに載った人が管理者になり、設定タブから管理画面（ユーザー・旅行の一覧、アカウント停止／復帰）が使える |
 
 ### 起動方法
 
@@ -183,7 +194,7 @@ mkdir -p web   # フロント一式（index.html / app.js / style.css / manifest
 JWT_SIGNING_KEY=<32文字以上のランダム文字列> DATABASE_PATH=/var/lib/tabilog/tabilog.db ./tabilog-server
 ```
 
-- API：`POST /api/auth/register`、`POST /api/auth/login`、`GET /api/auth/me`、`GET /api/config`（Googleログイン・Maps・航空便情報の有効可否。キー値は含まない）、`GET /auth/google/start`、`GET /auth/google/callback`、`GET/POST /api/trips`、`PUT/DELETE /api/trips/:id`、`GET/POST /api/trips/:id/members`、`PUT/DELETE /api/trips/:id/members/:userId`、`POST/GET /api/trips/:id/invite-links`、`DELETE /api/trips/:id/invite-links/:token`、`GET /api/invite-links/:token`、`POST /api/invite-links/:token/accept`、`POST /api/maps/places`・`POST /api/maps/directions`・`POST /api/maps/geocode`・`POST /api/flights/lookup`（いずれも認証必須の外部APIプロキシ）、`GET /health`
+- API：`POST /api/auth/register`、`POST /api/auth/login`、`GET /api/auth/me`、`GET /api/config`（Googleログイン・Maps・航空便情報の有効可否。キー値は含まない）、`GET /auth/google/start`、`GET /auth/google/callback`、`GET/POST /api/trips`、`PUT/DELETE /api/trips/:id`、`GET/POST /api/trips/:id/members`、`PUT/DELETE /api/trips/:id/members/:userId`、`POST/GET /api/trips/:id/invite-links`、`DELETE /api/trips/:id/invite-links/:token`、`GET /api/invite-links/:token`、`POST /api/invite-links/:token/accept`、`POST /api/maps/places`・`POST /api/maps/directions`・`POST /api/maps/geocode`・`POST /api/flights/lookup`（いずれも認証必須の外部APIプロキシ）、`GET /api/admin/overview`・`GET /api/admin/users`・`POST /api/admin/users/:id/suspend`・`GET /api/admin/trips`（いずれも管理者専用）、`GET /health`
 - レート制限（ログイン10回/分、登録5回/分、外部APIプロキシ30回/分、IP単位）、セキュリティヘッダー、JSONボディ上限12MB
 - 旅行の保存はヘッダー項目＋ `data` JSON（items/expenses/packing/accommodations）の一括保存で、更新時は `baseUpdatedAt` による楽観チェック（競合時は 409 でサーバー側コピーを返す）
 
@@ -202,7 +213,8 @@ JWT_SIGNING_KEY=<32文字以上のランダム文字列> DATABASE_PATH=/var/lib/
 機能の実装は完了しているが、有効化には以下が残っている：
 
 1. **Googleログイン用の OAuth クライアント**：Google Cloud で OAuth クライアント（Web）を作成し、リダイレクトURI に `https://nserver.taila9210d.ts.net/tabilog/auth/google/callback` を登録。サーバーの環境変数 `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` に設定する
-2. **再デプロイ**：v2.12 のバイナリとフロントを配置し直す（`sudo bash ~/tabilog-deploy/install.sh` を再実行。デプロイキットの中身を v2.12 に差し替えてから）
+2. **再デプロイ**：v2.14 のバイナリとフロントを配置し直す（`sudo bash ~/tabilog-deploy/install.sh` を再実行。デプロイキットの中身を v2.14 に差し替えてから）
 3. **Maps / 航空便情報の有効化（任意）**：上記 v2.12 の有効化手順の通り、`/etc/tabilog/tabilog.env` に `GOOGLE_MAPS_API_KEY` / `AVIATIONSTACK_API_KEY` を追記して再起動する。キーの発行自体はサーバー管理者の作業として残る
+4. **管理者の有効化（任意）**：上記 v2.14 の手順の通り、`/etc/tabilog/tabilog.env` に `ADMIN_EMAILS=...` を追記して再起動する
 
 ※クライアント側の APIキー入力は v2.10 で廃止し、v2.12 でサーバー側キー方式に移行済み。キーは `/api/config` に含まれず外に出ない。埋め込み地図は廃止され、Googleマップへのリンクで代替している。

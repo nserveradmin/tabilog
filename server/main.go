@@ -1,4 +1,4 @@
-// TabiLog サーバー v2.12
+// TabiLog サーバー v2.14
 // Go + SQLite 単一バイナリ。アカウント認証（JWT/bcrypt）、旅行の保存と共有（役割ベース権限）を提供する。
 // フロントエンドは ./web から静的配信し、/api/* を API として処理する（1プロセス構成）。
 package main
@@ -43,6 +43,7 @@ type Server struct {
 	aviationKey    string
 	proxyLimiter   *rateLimiter
 	upstream       *http.Client
+	adminEmails    map[string]bool
 }
 
 type ctxKey string
@@ -183,6 +184,12 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 			writeErr(w, http.StatusUnauthorized, "ログインが必要です")
 			return
 		}
+		/* 停止中のユーザーはトークンが有効でも API を使えない */
+		var suspended int
+		if err := s.db.QueryRow(`SELECT suspended FROM users WHERE id=?`, uid).Scan(&suspended); err == nil && suspended != 0 {
+			writeErr(w, http.StatusForbidden, "アカウントが停止されています")
+			return
+		}
 		ctx := context.WithValue(r.Context(), userIDKey, uid)
 		next(w, r.WithContext(ctx))
 	}
@@ -191,6 +198,24 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 func userID(r *http.Request) string {
 	v, _ := r.Context().Value(userIDKey).(string)
 	return v
+}
+
+/* ---------- 管理者判定（env ADMIN_EMAILS、カンマ区切り・大文字小文字を区別しない） ---------- */
+
+func (s *Server) isAdminEmail(email string) bool {
+	return s.adminEmails[strings.ToLower(strings.TrimSpace(email))]
+}
+
+// admin は管理者専用ハンドラの前段チェック。メールアドレスは DB の登録値で判定する。
+func (s *Server) admin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var email string
+		if err := s.db.QueryRow(`SELECT email FROM users WHERE id=?`, userID(r)).Scan(&email); err != nil || !s.isAdminEmail(email) {
+			writeErr(w, http.StatusForbidden, "管理者のみ利用できます")
+			return
+		}
+		next(w, r)
+	}
 }
 
 /* ---------- 署名付き state（OAuth 用、HMAC + 10分有効） ---------- */
@@ -238,6 +263,7 @@ type userOut struct {
 	ID       string `json:"id"`
 	Nickname string `json:"nickname"`
 	Email    string `json:"email"`
+	IsAdmin  bool   `json:"isAdmin"`
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
@@ -288,7 +314,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().Unix()
-	u := userOut{ID: randomID("u_"), Nickname: req.Nickname, Email: req.Email}
+	u := userOut{ID: randomID("u_"), Nickname: req.Nickname, Email: req.Email, IsAdmin: s.isAdminEmail(req.Email)}
 	if _, err := s.db.Exec(`INSERT INTO users(id, nickname, email, password_hash, agreed_at, created_at) VALUES(?,?,?,?,?,?)`,
 		u.ID, u.Nickname, u.Email, string(hash), now, now); err != nil {
 		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
@@ -313,11 +339,17 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	email := strings.ToLower(strings.TrimSpace(req.Email))
 	var u userOut
 	var hash string
-	err := s.db.QueryRow(`SELECT id, nickname, email, password_hash FROM users WHERE email=?`, email).Scan(&u.ID, &u.Nickname, &u.Email, &hash)
+	var suspended int
+	err := s.db.QueryRow(`SELECT id, nickname, email, password_hash, suspended FROM users WHERE email=?`, email).Scan(&u.ID, &u.Nickname, &u.Email, &hash, &suspended)
 	if err != nil || bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)) != nil {
 		writeErr(w, http.StatusUnauthorized, "メールアドレスまたはパスワードが正しくありません")
 		return
 	}
+	if suspended != 0 {
+		writeErr(w, http.StatusForbidden, "アカウントが停止されています")
+		return
+	}
+	u.IsAdmin = s.isAdminEmail(u.Email)
 	writeJSON(w, http.StatusOK, map[string]interface{}{"token": s.issueToken(u.ID), "user": u})
 }
 
@@ -328,6 +360,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "ユーザーが見つかりません")
 		return
 	}
+	u.IsAdmin = s.isAdminEmail(u.Email)
 	writeJSON(w, http.StatusOK, map[string]interface{}{"user": u})
 }
 
@@ -586,7 +619,12 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	email := strings.ToLower(strings.TrimSpace(info.Email))
 	var u userOut
-	err = s.db.QueryRow(`SELECT id, nickname, email FROM users WHERE email=?`, email).Scan(&u.ID, &u.Nickname, &u.Email)
+	var suspended int
+	err = s.db.QueryRow(`SELECT id, nickname, email, suspended FROM users WHERE email=?`, email).Scan(&u.ID, &u.Nickname, &u.Email, &suspended)
+	if err == nil && suspended != 0 {
+		fail("アカウントが停止されています")
+		return
+	}
 	if err != nil {
 		/* 新規ユーザー：Google の表示名をニックネームにし、同意日時は callback 通過時点で記録する */
 		nickname := truncRunes(strings.TrimSpace(info.Name), 50)
@@ -606,6 +644,7 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	u.IsAdmin = s.isAdminEmail(u.Email)
 	base := strings.TrimSuffix(s.publicBase, "/")
 	http.Redirect(w, r, base+"/#token="+s.issueToken(u.ID), http.StatusFound)
 }
@@ -1194,6 +1233,130 @@ func (s *Server) handleAcceptInviteLink(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok", "tripId": tripID, "alreadyMember": false})
 }
 
+/* ---------- 管理者API（v2.14、env ADMIN_EMAILS で有効化） ---------- */
+
+func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
+	var users, tripsN, members, suspendedUsers int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&users); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM trips`).Scan(&tripsN); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM trip_members`).Scan(&members); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE suspended!=0`).Scan(&suspendedUsers); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"users": users, "trips": tripsN, "members": members, "suspendedUsers": suspendedUsers,
+	})
+}
+
+type adminUserOut struct {
+	ID        string `json:"id"`
+	Email     string `json:"email"`
+	Name      string `json:"name"`
+	CreatedAt int64  `json:"createdAt"`
+	Suspended bool   `json:"suspended"`
+	IsAdmin   bool   `json:"isAdmin"`
+	TripCount int    `json:"tripCount"`
+}
+
+func (s *Server) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.Query(`SELECT u.id, u.email, u.nickname, u.created_at, u.suspended,
+		(SELECT COUNT(*) FROM trips WHERE owner_id=u.id) + (SELECT COUNT(*) FROM trip_members WHERE user_id=u.id)
+		FROM users u ORDER BY u.created_at ASC, u.id ASC`)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	defer rows.Close()
+	users := []adminUserOut{}
+	for rows.Next() {
+		var u adminUserOut
+		var susp int
+		if err := rows.Scan(&u.ID, &u.Email, &u.Name, &u.CreatedAt, &susp, &u.TripCount); err == nil {
+			u.Suspended = susp != 0
+			u.IsAdmin = s.isAdminEmail(u.Email)
+			users = append(users, u)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"users": users})
+}
+
+func (s *Server) handleAdminSuspend(w http.ResponseWriter, r *http.Request) {
+	targetID := r.PathValue("id")
+	var req struct {
+		Suspended bool `json:"suspended"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "リクエストが不正です")
+		return
+	}
+	var email string
+	err := s.db.QueryRow(`SELECT email FROM users WHERE id=?`, targetID).Scan(&email)
+	if err == sql.ErrNoRows {
+		writeErr(w, http.StatusNotFound, "ユーザーが見つかりません")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if req.Suspended {
+		if targetID == userID(r) {
+			writeErr(w, http.StatusBadRequest, "自分自身は停止できません")
+			return
+		}
+		if s.isAdminEmail(email) {
+			writeErr(w, http.StatusBadRequest, "管理者は停止できません")
+			return
+		}
+	}
+	susp := 0
+	if req.Suspended {
+		susp = 1
+	}
+	if _, err := s.db.Exec(`UPDATE users SET suspended=? WHERE id=?`, susp, targetID); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok", "suspended": req.Suspended})
+}
+
+type adminTripOut struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	OwnerEmail  string `json:"ownerEmail"`
+	MemberCount int    `json:"memberCount"`
+	UpdatedAt   int64  `json:"updatedAt"`
+}
+
+func (s *Server) handleAdminTrips(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.Query(`SELECT t.id, t.name, COALESCE(u.email, ''),
+		(SELECT COUNT(*) FROM trip_members WHERE trip_id=t.id), t.updated_at
+		FROM trips t LEFT JOIN users u ON u.id=t.owner_id ORDER BY t.updated_at DESC`)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	defer rows.Close()
+	trips := []adminTripOut{}
+	for rows.Next() {
+		var t adminTripOut
+		if err := rows.Scan(&t.ID, &t.Title, &t.OwnerEmail, &t.MemberCount, &t.UpdatedAt); err == nil {
+			trips = append(trips, t)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"trips": trips})
+}
+
 /* ---------- 起動 ---------- */
 
 func securityHeaders(next http.Handler) http.Handler {
@@ -1273,6 +1436,35 @@ func main() {
 	if _, err := db.Exec(schema); err != nil {
 		log.Fatal(err)
 	}
+	/* v2.14：users.suspended の冪等移行（既存 DB にカラムが無ければ追加する） */
+	{
+		rows, err := db.Query(`PRAGMA table_info(users)`)
+		if err != nil {
+			log.Fatal(err)
+		}
+		found := false
+		for rows.Next() {
+			var cid int
+			var name, colType string
+			var notNull, pk int
+			var dflt sql.NullString
+			if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err == nil && name == "suspended" {
+				found = true
+			}
+		}
+		rows.Close()
+		if !found {
+			if _, err := db.Exec(`ALTER TABLE users ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0`); err != nil {
+				log.Fatal(err)
+			}
+		}
+	}
+	adminEmails := map[string]bool{}
+	for _, e := range strings.Split(os.Getenv("ADMIN_EMAILS"), ",") {
+		if e = strings.ToLower(strings.TrimSpace(e)); e != "" {
+			adminEmails[e] = true
+		}
+	}
 
 	s := &Server{
 		db:             db,
@@ -1287,6 +1479,7 @@ func main() {
 		aviationKey:    os.Getenv("AVIATIONSTACK_API_KEY"),
 		proxyLimiter:   newRateLimiter(),
 		upstream:       &http.Client{Timeout: 10 * time.Second},
+		adminEmails:    adminEmails,
 	}
 
 	mux := http.NewServeMux()
@@ -1316,6 +1509,10 @@ func main() {
 	mux.HandleFunc("POST /api/maps/directions", s.auth(s.handleMapsDirections))
 	mux.HandleFunc("POST /api/maps/geocode", s.auth(s.handleMapsGeocode))
 	mux.HandleFunc("POST /api/flights/lookup", s.auth(s.handleFlightLookup))
+	mux.HandleFunc("GET /api/admin/overview", s.auth(s.admin(s.handleAdminOverview)))
+	mux.HandleFunc("GET /api/admin/users", s.auth(s.admin(s.handleAdminUsers)))
+	mux.HandleFunc("POST /api/admin/users/{id}/suspend", s.auth(s.admin(s.handleAdminSuspend)))
+	mux.HandleFunc("GET /api/admin/trips", s.auth(s.admin(s.handleAdminTrips)))
 	mux.HandleFunc("GET /manifest.webmanifest", func(w http.ResponseWriter, r *http.Request) {
 		/* FileServer の MIME 推定に頼らず、PWA 用の Content-Type を明示する */
 		w.Header().Set("Content-Type", "application/manifest+json")
