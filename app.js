@@ -1,5 +1,5 @@
 'use strict';
-/* TabiLog v2.25 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.26 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps連携（サーバー経由） / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
@@ -133,6 +133,7 @@ function showToast(msg, long) {
 /* ---------- モーダル ---------- */
 let modalOnClose = null;
 let modalSeq = 0;
+let calState = null;   /* v2.26：カスタムカレンダーの状態 { id, ym, min, max } */
 function openModal(html, onClose) {
   modalSeq++;
   modalOnClose = onClose || null;
@@ -140,6 +141,7 @@ function openModal(html, onClose) {
     '<div class="modal-bg" onclick="if(event.target===this)closeModal()"><div class="modal">' + html + '</div></div>';
 }
 function closeModal() {
+  if (calState) closeCalendar();   /* v2.26：カレンダーが開いたまま編集モーダルだけ閉じないように */
   if (modalOnClose) { const f = modalOnClose; modalOnClose = null; f(); }
   document.getElementById('modal-root').innerHTML = '';
 }
@@ -193,6 +195,91 @@ function draftVal(key, id, fallback) {
   return (d && d[id] != null) ? d[id] : (fallback || '');
 }
 function clearDraft(key) { delete drafts[key]; }
+
+/* ---------- カスタムカレンダー日付ピッカー（v2.26） ----------
+   ネイティブの date ピッカーは範囲外の日付（終了日＜開始日など）も選べてしまうため、
+   範囲ペアの日付は自前カレンダーで「選べない日は disabled」に統一する。
+   値は従来通り同じ ID の hidden input に保持するので、val()・下書き
+   （captureDraft / draftVal）・保存コードは無変更でそのまま動く。
+   カレンダーはモーダルとは別のレイヤー（#cal-root、z-index 55）で開くため、
+   openModal の差し替えに巻き込まれず、編集モーダルの上に重ねて表示できる。 */
+const dateFieldCfg = {};   /* id -> { minFrom: 相方フィールドの id, maxFrom: 同 } */
+function regDatePair(startId, endId) {
+  dateFieldCfg[startId] = { maxFrom: endId };
+  dateFieldCfg[endId] = { minFrom: startId };
+}
+function dateFieldHtml(id, value) {
+  const v = value || '';
+  return '<input type="hidden" id="' + id + '" value="' + esc(v) + '">' +
+    '<button type="button" class="date-field" id="' + id + '-disp" onclick="openCalendar(\'' + id + '\')">' +
+    '<span class="' + (v ? '' : 'df-none') + '">' + (v ? esc(fmtDate(v)) : '未設定') + '</span>' + icon('chevD', 18) + '</button>';
+}
+function syncDateField(id) {
+  const disp = document.getElementById(id + '-disp');
+  if (!disp) return;
+  const span = disp.querySelector('span');
+  if (!span) return;
+  const v = val(id);
+  span.textContent = v ? fmtDate(v) : '未設定';
+  span.classList.toggle('df-none', !v);
+}
+/* calState の宣言はモーダル節（上部）に置く（closeModal から参照するため） */
+function openCalendar(id) {
+  const cfg = dateFieldCfg[id] || {};
+  const min = cfg.minFrom ? val(cfg.minFrom) : '';
+  const max = cfg.maxFrom ? val(cfg.maxFrom) : '';
+  const base = val(id) || min || max || todayStr();
+  calState = { id, ym: base.slice(0, 7), min, max };
+  renderCalendar();
+}
+function closeCalendar() {
+  calState = null;
+  const root = document.getElementById('cal-root');
+  if (root) root.innerHTML = '';
+}
+function calShiftMonth(dir) {
+  if (!calState) return;
+  const d = parseDate(calState.ym + '-01');
+  d.setMonth(d.getMonth() + dir);
+  calState.ym = toStr(d).slice(0, 7);
+  renderCalendar();
+}
+function calPick(ds) {
+  if (!calState) return;
+  const id = calState.id;
+  const el = document.getElementById(id);
+  if (el) el.value = ds;
+  syncDateField(id);
+  closeCalendar();
+}
+function renderCalendar() {
+  if (!calState) return;
+  let root = document.getElementById('cal-root');
+  if (!root) { root = document.createElement('div'); root.id = 'cal-root'; document.body.appendChild(root); }
+  const first = parseDate(calState.ym + '-01');
+  const y = first.getFullYear(), mo = first.getMonth();
+  const daysInMonth = new Date(y, mo + 1, 0).getDate();
+  const cur = val(calState.id);
+  const today = todayStr();
+  let cells = '';
+  for (let i = 0; i < first.getDay(); i++) cells += '<span class="cal-cell"></span>';
+  for (let d = 1; d <= daysInMonth; d++) {
+    const ds = calState.ym + '-' + String(d).padStart(2, '0');
+    const dis = (calState.min && ds < calState.min) || (calState.max && ds > calState.max);
+    if (dis) cells += '<button type="button" class="cal-day dis" disabled>' + d + '</button>';
+    else cells += '<button type="button" class="cal-day' + (ds === cur ? ' sel' : '') + (ds === today ? ' today' : '') + '" onclick="calPick(\'' + ds + '\')">' + d + '</button>';
+  }
+  root.innerHTML =
+    '<div class="cal-bg" onclick="if(event.target===this)closeCalendar()"><div class="cal-pop">' +
+    '<div class="cal-head"><button type="button" class="cal-nav" onclick="calShiftMonth(-1)" aria-label="前月">' + icon('chevL', 20) + '</button>' +
+    '<div class="cal-title">' + y + '年' + (mo + 1) + '月</div>' +
+    '<button type="button" class="cal-nav" onclick="calShiftMonth(1)" aria-label="次月">' + icon('chevR', 20) + '</button></div>' +
+    '<div class="cal-dow">' + WEEK.map(wd => '<span>' + wd + '</span>').join('') + '</div>' +
+    '<div class="cal-grid">' + cells + '</div>' +
+    '<div class="cal-foot"><button type="button" class="btn ghost" onclick="calPick(\'\')">クリア（未設定にする）</button>' +
+    '<button type="button" class="btn ghost" onclick="closeCalendar()">閉じる</button></div>' +
+    '</div></div>';
+}
 
 /* ---------- API ---------- */
 const DEFAULT_SERVER_URL = 'https://nserver.taila9210d.ts.net/tabilog';
@@ -975,8 +1062,8 @@ function openTripEditor(id) {
     '<label class="f">旅行名<span class="req">*</span></label><input type="text" id="f-name" value="' + esc(v('name')) + '" placeholder="例：京都旅行">' +
     '<div class="ferr" id="err-name"></div>' +
     (t ? '<label class="f">目的地</label>' : '<label class="f">目的地（任意）</label>') + '<input type="text" id="f-dest" value="' + esc(v('destination')) + '" placeholder="例：京都">' +
-    '<div class="row2"><div><label class="f">開始日</label><input type="date" id="f-start" value="' + esc(v('start')) + '"></div>' +
-    '<div><label class="f">終了日</label><input type="date" id="f-end" value="' + esc(v('end')) + '"></div></div>' +
+    '<div class="row2"><div><label class="f">開始日</label>' + dateFieldHtml('f-start', v('start')) + '</div>' +
+    '<div><label class="f">終了日</label>' + dateFieldHtml('f-end', v('end')) + '</div></div>' +
     '<div class="ferr" id="err-dates"></div>' +
     '<label class="f">カバーのテーマ</label><input type="hidden" id="f-cover" value="' + esc(t ? coverOf(t) : draftVal(key, 'f-cover', 'sora')) + '">' +
     '<div class="cover-swatches">' + COVER_THEMES.map(th => '<button type="button" class="swatch cov-' + th.id + '" data-cover="' + th.id + '" onclick="pickCover(this)"><span>' + th.label + '</span></button>').join('') + '</div>' +
@@ -987,6 +1074,7 @@ function openTripEditor(id) {
     '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" id="trip-save" onclick="saveTrip(\'' + (id || '') + '\')">保存</button></div>',
     () => { if (!id) captureDraft(key, ['f-name', 'f-dest', 'f-start', 'f-end', 'f-budget', 'f-memo', 'f-cover']); });
   markCoverSwatches();
+  regDatePair('f-start', 'f-end');   /* v2.26：開始日⇔終了日の範囲をカレンダー側で制限 */
 }
 function markCoverSwatches() {
   const cur = document.getElementById('f-cover');
@@ -1859,8 +1947,8 @@ function openAccomEditor(id) {
     '<label class="f">施設名<span class="req">*</span></label><input type="text" id="a-name" value="' + esc(dv('a-name', a ? a.name : '')) + '" placeholder="例：〇〇ホテル">' +
     '<div class="ferr" id="err-aname"></div>' +
     '<label class="f">住所</label><input type="text" id="a-address" value="' + esc(dv('a-address', a ? a.address : '')) + '" placeholder="例：京都市東山区〇〇">' +
-    '<div class="row2"><div><label class="f">チェックイン日</label><input type="date" id="a-cidate" value="' + esc(dv('a-cidate', a ? a.checkInDate : t.start)) + '"></div>' +
-    '<div><label class="f">チェックアウト日</label><input type="date" id="a-codate" value="' + esc(dv('a-codate', a ? a.checkOutDate : (t.start ? addDays(t.start, 1) : ''))) + '"></div></div>' +
+    '<div class="row2"><div><label class="f">チェックイン日</label>' + dateFieldHtml('a-cidate', dv('a-cidate', a ? a.checkInDate : t.start)) + '</div>' +
+    '<div><label class="f">チェックアウト日</label>' + dateFieldHtml('a-codate', dv('a-codate', a ? a.checkOutDate : (t.start ? addDays(t.start, 1) : ''))) + '</div></div>' +
     '<div class="ferr" id="err-adates"></div>' +
     '<div class="row2"><div><label class="f">チェックイン時刻</label><input type="time" id="a-citime" value="' + esc(dv('a-citime', a ? a.checkInTime : '15:00')) + '"></div>' +
     '<div><label class="f">最終チェックイン</label><input type="time" id="a-lasttime" value="' + esc(dv('a-lasttime', a ? a.lastCheckInTime : '')) + '"></div></div>' +
@@ -1869,6 +1957,7 @@ function openAccomEditor(id) {
     '<label class="f">メモ</label><textarea id="a-memo" placeholder="予約番号・食事時間など">' + esc(dv('a-memo', a ? a.memo : '')) + '</textarea>' +
     '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" onclick="saveAccom(\'' + (id || '') + '\')">保存</button></div>',
     () => { if (!a) captureDraft(dkey, ['a-name', 'a-address', 'a-cidate', 'a-codate', 'a-citime', 'a-lasttime', 'a-cotime', 'a-room', 'a-memo']); });
+  regDatePair('a-cidate', 'a-codate');   /* v2.26：チェックイン日⇔チェックアウト日の範囲をカレンダー側で制限 */
 }
 function saveAccom(id) {
   const t = getTrip(state.tripId); if (!t) return;
@@ -2071,7 +2160,7 @@ function renderSettings() {
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.25<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索（Yahoo!ローカルサーチ／Google Places、サーバー設定時）・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理画面（VPN専用ページ）／お問い合わせ／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
+    '<div class="trip-meta">TabiLog v2.26<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索（Yahoo!ローカルサーチ／Google Places、サーバー設定時）・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理画面（VPN専用ページ）／お問い合わせ／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
     '<div style="margin-top:10px;font-size:13px"><a href="privacy" style="color:var(--accent-dark)">プライバシーポリシー</a></div></div>';
 }
 async function reloadFromServer() {
