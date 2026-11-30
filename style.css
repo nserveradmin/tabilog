@@ -227,6 +227,10 @@ textarea{min-height:64px;resize:vertical}
 
 /* ----- その他 ----- */
 .progress-note{font-size:13px;color:var(--sub);margin:6px 2px 12px;line-height:1.65}
+.transit-detail{background:#E9F7F9;border-radius:12px;padding:10px 12px;margin:8px 0 4px;font-size:13px;line-height:1.7;color:var(--text)}
+.transit-detail .td-head{font-weight:700}
+.transit-detail .td-leg{margin-top:2px}
+.transit-detail .td-stations{margin-top:4px;color:var(--sub);font-size:12.5px}
 .note-box{background:var(--surface);border:none;border-radius:var(--radius);box-shadow:var(--shadow);padding:14px 16px;font-size:13.5px;line-height:1.75;margin-bottom:12px;color:var(--text)}
 .next-banner{background:#E9F7F9;border:none;border-radius:var(--radius);padding:13px 16px;margin-bottom:12px;font-size:14px;line-height:1.65}
 .next-banner .nb-label{font-size:11px;font-weight:700;letter-spacing:.12em;color:var(--accent-dark)}

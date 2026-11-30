@@ -1,5 +1,5 @@
 'use strict';
-/* TabiLog v2.23 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.24 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps連携（サーバー経由） / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
@@ -179,7 +179,9 @@ function focusField(id) {
   try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) { /* ignore */ } }
 }
 
-/* モーダルの入力下書き（閉じても消えないよう保持する） */
+/* モーダルの入力下書き。予定/移動の追加（item-new-*）は種別切替の間だけ保持し、
+   閉じる・保存したら消す（v2.24：閉じても残る仕様だと「前回の入力が残る」ため）。
+   その他のエディタの下書きは従来通り閉じても保持する */
 const drafts = {};
 function captureDraft(key, ids) {
   const d = {};
@@ -1127,6 +1129,7 @@ function openItemEditor(id, kind) {
   const it = id ? t.data.items.find(i => i.id === id) : null;
   const k = it ? it.kind : (kind || 'stay');
   newItemKind = it ? null : k;
+  editingTransitDetail = null; /* v2.24：フォーム内検索の結果は開くたびにリセットする */
   const dkey = 'item-new-' + k;
   const dv = (fid, fallback) => it ? fallback : draftVal(dkey, fid, fallback);
   const catOpts = CATEGORIES.map(c => '<option value="' + c + '"' + ((it ? it.category : draftVal(dkey, 'f-cat', '')) === c ? ' selected' : '') + '>' + c + '</option>').join('');
@@ -1145,6 +1148,27 @@ function openItemEditor(id, kind) {
       (it ? '<button class="textlink" onclick="window.open(mapsSearchUrl(document.getElementById(\'f-title\').value || \'\'),\'_blank\')">Googleマップで開く</button>' : '');
   } else {
     editingFlightInfo = it ? (it.flightInfo || '') : '';
+    /* v2.24：電車の経路検索用に駅名（出発駅・到着駅）を入力できるようにする。
+       保存済みの駅名があればそれを、無ければ前後の予定タイトルが駅名らしい
+       （「駅」を含む）場合に初期値として入れる */
+    let stationFromVal = '', stationToVal = '';
+    if (transitEnabled()) {
+      stationFromVal = it ? (it.fromStation || '') : '';
+      stationToVal = it ? (it.toStation || '') : '';
+      if (!stationFromVal || !stationToVal) {
+        const dl = computeDay(t, it ? it.date : state.day);
+        let fromTitle = '', toTitle = '';
+        if (it) {
+          const ends = moveStayItems(t, dl, it.id);
+          if (ends) { fromTitle = ends.from.title || ''; toTitle = ends.to.title || ''; }
+        } else {
+          const stays = dl.filter(x => x.kind === 'stay');
+          if (stays.length) fromTitle = stays[stays.length - 1].title || '';
+        }
+        if (!stationFromVal && fromTitle && fromTitle.indexOf('駅') >= 0) stationFromVal = fromTitle;
+        if (!stationToVal && toTitle && toTitle.indexOf('駅') >= 0) stationToVal = toTitle;
+      }
+    }
     fields = '<label class="f">移動手段</label><select id="f-transport" onchange="toggleFlightFields()">' + trOpts + '</select>' +
       '<label class="f">区間メモ（任意）</label><input type="text" id="f-title" value="' + esc(dv('f-title', it ? it.title : '')) + '" placeholder="例：京都駅 → 清水道">' +
       '<div class="row2"><div><label class="f">出発時刻 <span class="hint">空欄で自動計算</span></label><input type="time" id="f-start" value="' + (it && it.startMin != null ? minToTime(it.startMin) : dv('f-start', '')) + '"></div>' +
@@ -1152,7 +1176,13 @@ function openItemEditor(id, kind) {
       durPresetsHtml() +
       (it && it.durAuto ? '<div class="progress-note">所要時間は自動取得した値です。変更すると手動設定として保護され、まとめて取得では上書きされません。</div>' : '') +
       (it && mapsEnabled() ? '<button class="textlink" onclick="closeModal();fetchMoveDuration(\'' + it.id + '\')">所要時間を自動取得</button>' : '') +
-      (it && transitEnabled() ? '<div id="f-transit-wrap" style="display:none"><button type="button" class="btn ghost small" onclick="fetchTransitDuration(\'' + it.id + '\')">所要時間を取得</button><div class="progress-note" id="f-transit-note"></div></div>' : '') +
+      (transitEnabled() ? '<div id="f-transit-wrap" style="display:none">' +
+      '<div class="row2"><div><label class="f">出発駅</label><input type="text" id="f-from-station" value="' + esc(stationFromVal) + '" placeholder="例：京都駅"></div>' +
+      '<div><label class="f">到着駅</label><input type="text" id="f-to-station" value="' + esc(stationToVal) + '" placeholder="例：清水五条駅"></div></div>' +
+      '<button type="button" class="btn ghost small" onclick="fetchTransitDuration(\'' + (id || '') + '\')">経路を検索</button>' +
+      '<div class="field-note">駅名を入れると駅名で検索します。空欄の場合は、移動の前後の予定から検索します（新規の移動は駅名を入力してください）。検索すると出発時刻・所要時間・運賃を下の欄に反映します。</div>' +
+      '<div class="progress-note" id="f-transit-note"></div>' +
+      '<div id="f-transit-detail">' + (it && it.routeDetail ? transitDetailHtml(it.routeDetail) : '') + '</div></div>' : '') +
       '<div id="f-flight-wrap" style="display:none">' +
       '<label class="f">便名</label><input type="text" id="f-flightno" value="' + esc(it ? (it.flightNo || '') : '') + '" placeholder="例：NH105">' +
       '<div class="progress-note" id="f-flightinfo">' + esc(it ? (it.flightInfo || '') : '') + '</div>' +
@@ -1179,7 +1209,11 @@ function openItemEditor(id, kind) {
     '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" onclick="saveItem(\'' + (id || '') + '\',\'' + k + '\')">保存</button></div>' +
     (it ? '<div class="seg-btns"><button class="btn ghost" onclick="duplicateItem(\'' + it.id + '\')">複製する</button><button class="btn ghost" onclick="openCopyItemModal(\'' + it.id + '\')">別の日にコピー</button></div>' : '') +
     (it ? '<button class="btn danger-text block" onclick="askDeleteItem(\'' + it.id + '\')">この項目を削除</button>' : ''),
-    () => { if (!it) captureDraft(dkey, ['f-title', 'f-start', 'f-dur', 'f-cost', 'f-cat', 'f-memo', 'f-genre', 'f-payer']); });
+    /* v2.24：新規追加の下書きは種別切替（switchItemKind）の間だけ使う。モーダルを
+       閉じたら（キャンセル・背景タップ・保存後の closeModal すべて）両種別分を消し、
+       次に開いたときは常に白紙にする。以前は閉じるたびに captureDraft で保存して
+       いたため、保存した内容まで次回に残ってしまっていた */
+    () => { clearDraft('item-new-stay'); clearDraft('item-new-move'); });
   if (!it && !drafts[dkey]) { const s = document.getElementById('f-cat'); if (s && !draftVal(dkey, 'f-cat', '')) s.value = (k === 'move') ? '交通費' : '施設・観光費'; }
   markGenreChips();
   toggleFlightFields();
@@ -1213,6 +1247,10 @@ function pickGenre(btn) {
 }
 function saveItem(id, kind) {
   const t = getTrip(state.tripId); if (!t) return;
+  /* v2.24：自動取得の判定用に、保存前の移動の状態（区間・日時の署名と所要時間）を控える */
+  const prevItem = id ? t.data.items.find(i => i.id === id) : null;
+  const prevSig = (kind === 'move' && prevItem) ? transitSignature(t, prevItem) : null;
+  const prevTravelMin = prevItem ? (prevItem.travelMin || 0) : 0;
   const title = val('f-title');
   setErr('err-title', ''); setFormErr('err-item', '');
   if (kind === 'stay' && !title) { setErr('err-title', '場所・やることを入力してください'); return; }
@@ -1232,10 +1270,14 @@ function saveItem(id, kind) {
     if (data.transport === '飛行機') { data.flightNo = val('f-flightno'); data.flightInfo = editingFlightInfo || ''; }
     else { data.flightNo = ''; data.flightInfo = ''; }
     /* 所要時間を手動で変更したら durAuto=false（自動取得で上書きしない）。新規作成も手動扱い */
-    const oldItem = id ? t.data.items.find(i => i.id === id) : null;
-    if (!oldItem || (oldItem.travelMin || 0) !== data.travelMin) data.durAuto = false;
+    if (!prevItem || (prevItem.travelMin || 0) !== data.travelMin) data.durAuto = false;
+    /* v2.24：駅名と、フォーム内で検索済みの経路詳細を保存する（欄がある場合のみ。
+       欄が無い＝機能未設定の環境では保存済みの値を消さない） */
+    if (document.getElementById('f-from-station')) { data.fromStation = val('f-from-station'); data.toStation = val('f-to-station'); }
+    if (editingTransitDetail && data.transport === '電車') data.routeDetail = editingTransitDetail;
   }
   data.splitWith = readSplitWith();
+  let savedItem = null;
   if (id) {
     const doneEl = document.getElementById('f-done');
     const skipEl = document.getElementById('f-skip');
@@ -1244,14 +1286,26 @@ function saveItem(id, kind) {
     const target = t.data.items.find(i => i.id === id);
     Object.assign(target, data);
     stampEntry(target, false);
+    savedItem = target;
   } else {
     const ni = Object.assign({ id: uid(), tripId: t.id, date: state.day }, data);
     stampEntry(ni, true);
     t.data.items.push(ni);
+    savedItem = ni;
   }
   t.updatedAt = Date.now();
   clearDraft('item-new-' + kind);
   save(); closeModal(); renderPlan();
+  /* v2.24：電車の移動は、保存後に経路を自動取得して出発時刻・所要時間・運賃を反映する。
+     フォーム内で検索済みの場合は、その結果の署名を記録して再取得を防ぐ */
+  if (kind === 'move' && savedItem) {
+    if (editingTransitDetail && savedItem.transport === '電車') {
+      savedItem.transitSig = transitSignature(t, savedItem);
+      save();
+    } else {
+      maybeAutoFetchTransit(t, savedItem, prevSig, prevTravelMin);
+    }
+  }
 }
 function askDeleteItem(id) {
   const t = getTrip(state.tripId); if (!t) return;
@@ -1281,7 +1335,7 @@ function openExpenseEditor(id) {
   openModal(modalHead(e ? '費用を編集' : '費用を追加') +
     '<label class="f">内容<span class="req">*</span></label><input type="text" id="f-title" value="' + esc(dv('f-title', e ? e.title : '')) + '" placeholder="例：ホテル代">' +
     '<div class="ferr" id="err-title"></div>' +
-    '<label class="f">日付</label><input type="date" id="f-date" value="' + esc(dv('f-date', e ? (e.date || '') : (state.day || t.start || ''))) + '">' +
+    '<label class="f">日付（任意）</label><input type="date" id="f-date" value="' + esc(dv('f-date', e ? (e.date || '') : (state.day || t.start || ''))) + '">' +
     '<div class="row2"><div><label class="f">金額（円）</label><input type="number" id="f-amount" min="0" inputmode="numeric" value="' + esc(dv('f-amount', e ? e.amount : '0')) + '"></div>' +
     '<div><label class="f">費目</label><select id="f-cat">' + catOpts + '</select></div></div>' +
     '<div class="ferr" id="err-amount"></div>' +
@@ -1303,10 +1357,10 @@ function saveExpense(id) {
   const amtRaw = val('f-amount');
   if (amtRaw && !/^\d+$/.test(amtRaw)) { setErr('err-amount', '金額は数字で入力してください'); return; }
   const splitEl = document.getElementById('f-split');
-  let expDate = val('f-date');
-  if (!expDate && id) { const cur = t.data.expenses.find(x => x.id === id); expDate = (cur && cur.date) || ''; }
-  if (!expDate) expDate = state.day || t.start || '';
-  const data = { title, amount: amtRaw ? parseInt(amtRaw, 10) : 0, category: val('f-cat') || 'その他', payer: val('f-payer'), split: !!(splitEl && splitEl.checked), splitWith: readSplitWith(), date: expDate };
+  /* v2.24：日付は任意。空欄で保存したら空のままにする（以前は編集時に旧日付へ、
+     新規時に表示中の日へ自動で戻してしまい、空白にできなかった）。
+     費用一覧は日付なし（「日付なし」グループ）に対応済み */
+  const data = { title, amount: amtRaw ? parseInt(amtRaw, 10) : 0, category: val('f-cat') || 'その他', payer: val('f-payer'), split: !!(splitEl && splitEl.checked), splitWith: readSplitWith(), date: val('f-date') };
   if (id) {
     const target = t.data.expenses.find(x => x.id === id);
     Object.assign(target, data);
@@ -2013,7 +2067,7 @@ function renderSettings() {
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.23<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索（Yahoo!ローカルサーチ／Google Places、サーバー設定時）・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理画面（VPN専用ページ）／お問い合わせ／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
+    '<div class="trip-meta">TabiLog v2.24<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索（Yahoo!ローカルサーチ／Google Places、サーバー設定時）・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理画面（VPN専用ページ）／お問い合わせ／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
     '<div style="margin-top:10px;font-size:13px"><a href="privacy" style="color:var(--accent-dark)">プライバシーポリシー</a></div></div>';
 }
 async function reloadFromServer() {
@@ -2870,54 +2924,218 @@ function moveCoordEndpoints(dayList, itemId) {
   if (!ok(from) || !ok(to)) return null;
   return { startLat: from.lat, startLng: from.lng, goalLat: to.lat, goalLng: to.lng };
 }
-/* 移動エディタ内の「所要時間を取得」：結果を所要時間欄（と運賃があれば費用欄）へ反映する */
+/* ---------- v2.24：駅名検索・自動取得 ----------
+   経路検索の基準日時は、その移動がある日の日付＋開始時刻（手動設定があればそれ、
+   無ければタイムライン計算値、どちらも無ければ 9:00）。サーバーは startTime を
+   NAVITIME の start_time として渡す。結果は所要時間だけでなく、出発時刻・運賃も
+   反映し、経路詳細（路線・経由駅・発着時刻）は routeDetail として項目に保存する */
+let editingTransitDetail = null;
+
+/* 駅名・場所名から座標を解決する。ジオコーダで駄目ならスポット検索の先頭候補を使う */
+async function resolvePlaceCoords(name) {
+  if (!name) return null;
+  const g = await geocodeByTitle(name);
+  if (g) return g;
+  try {
+    const data = await apiPostJSON('/api/maps/places', { query: name });
+    const r = data && Array.isArray(data.results) ? data.results[0] : null;
+    const loc = r && r.geometry && r.geometry.location;
+    if (loc && typeof loc.lat === 'number' && typeof loc.lng === 'number') return { lat: loc.lat, lng: loc.lng };
+  } catch (e) { /* ignore */ }
+  return null;
+}
+
+/* その移動の「日付＋予定出発時刻」から NAVITIME 用の startTime 文字列を作る */
+function transitStartTimeStr(t, item) {
+  let startMin = item.startMin != null ? item.startMin : null;
+  if (startMin == null) {
+    const c = computeDay(t, item.date).find(x => x.id === item.id);
+    startMin = c && c._start != null ? c._start : 540;
+  }
+  return item.date + 'T' + String(Math.floor(startMin / 60)).padStart(2, '0') + ':' + String(startMin % 60).padStart(2, '0') + ':00';
+}
+
+/* 経路検索で使う駅名：保存済みの駅名を優先し、無ければ前後の予定タイトルが
+   駅名らしい（「駅」を含む）場合にそれを使う。編集画面の初期値表示と同じ基準 */
+function effectiveStations(t, item, ends) {
+  let from = (item.fromStation || '').trim(), to = (item.toStation || '').trim();
+  if ((!from || !to) && ends) {
+    if (!from && ends.from.title && ends.from.title.indexOf('駅') >= 0) from = ends.from.title.trim();
+    if (!to && ends.to.title && ends.to.title.indexOf('駅') >= 0) to = ends.to.title.trim();
+  }
+  return { from, to };
+}
+
+/* 区間・日時が変わったかを判定するための署名（駅名・日付・出発時刻・前後の予定） */
+function transitSignature(t, item) {
+  if (!item) return '';
+  const ends = moveStayItems(t, computeDay(t, item.date), item.id);
+  const st = effectiveStations(t, item, ends);
+  return [st.from, st.to, item.date || '', item.startMin != null ? item.startMin : '',
+    ends ? (ends.from.id + ':' + (ends.from.title || '')) : '',
+    ends ? (ends.to.id + ':' + (ends.to.title || '')) : ''].join('|');
+}
+
+/* 移動の経路検索用エンドポイント（座標）を解決する。
+   駅名が両方そろえば駅名から、無ければ前後の予定（座標 or ジオコーダ補完）から。
+   戻り値：{ep} または {error: 理由} */
+async function resolveTransitEndpoints(t, item) {
+  const ends0 = moveStayItems(t, computeDay(t, item.date), item.id);
+  const st = effectiveStations(t, item, ends0);
+  if (st.from && st.to) {
+    const a = await resolvePlaceCoords(st.from);
+    if (!a) return { error: '「' + st.from + '」の場所が特定できませんでした' };
+    const b = await resolvePlaceCoords(st.to);
+    if (!b) return { error: '「' + st.to + '」の場所が特定できませんでした' };
+    return { ep: { startLat: a.lat, startLng: a.lng, goalLat: b.lat, goalLng: b.lng } };
+  }
+  const ends = ends0;
+  if (!ends) return { error: '移動の前後に予定（場所）が必要です' };
+  /* v2.21：座標が付いていない予定は、タイトルでジオコーダを試みて座標を補う
+     （成功したら予定に保存するので次回からはそのまま使える） */
+  let changed = false;
+  for (const stay of [ends.from, ends.to]) {
+    if (hasCoords(stay)) continue;
+    if (!stay.title) return { error: '移動の前後の予定に場所の名前が入っていません' };
+    const g = await geocodeByTitle(stay.title);
+    if (!g) return { error: '「' + stay.title + '」の場所が特定できませんでした' };
+    stay.lat = g.lat; stay.lng = g.lng;
+    changed = true;
+  }
+  if (changed) { t.updatedAt = Date.now(); save(); }
+  return { ep: { startLat: ends.from.lat, startLng: ends.from.lng, goalLat: ends.to.lat, goalLng: ends.to.lng } };
+}
+
+async function callTransitRoute(ep, startTime) {
+  return apiPostJSON('/api/transit/route', { startLat: ep.startLat, startLng: ep.startLng, goalLat: ep.goalLat, goalLng: ep.goalLng, startTime });
+}
+
+/* 経路詳細の表示（編集画面内）。番線は応答に含まれている場合だけ出す
+   （RapidAPI の平均データでは返らないため、通常は表示されない） */
+function transitDetailHtml(d) {
+  if (!d) return '';
+  let h = '<div class="transit-detail">';
+  if (d.departTime || d.arriveTime || d.durationMin != null) {
+    h += '<div class="td-head">' + (d.departTime ? d.departTime + '発' : '') + (d.arriveTime ? ' → ' + d.arriveTime + '着' : '') +
+      (d.durationMin != null ? '（約' + d.durationMin + '分' + (d.transitCount != null ? '／乗換 ' + d.transitCount + '回' : '') + '）' : '') +
+      (d.fare != null ? '　運賃 ' + yen(d.fare) : '') + '</div>';
+  }
+  (Array.isArray(d.legs) ? d.legs : []).forEach(l => {
+    h += '<div class="td-leg">' + esc(l.line || '') + '：' + esc(l.from || '') + (l.depart ? ' ' + esc(l.depart) : '') +
+      ' → ' + esc(l.to || '') + (l.arrive ? ' ' + esc(l.arrive) : '') + (l.platform ? '（' + esc(l.platform) + '）' : '') + '</div>';
+  });
+  if (Array.isArray(d.stations) && d.stations.length) {
+    h += '<div class="td-stations">経由駅：' + d.stations.map(esc).join('・') + '</div>';
+  }
+  return h + '</div>';
+}
+
+/* 検索結果をフォーム欄へ反映する共通処理（所要時間・出発時刻・運賃） */
+function applyTransitToForm(data) {
+  const durEl = document.getElementById('f-dur');
+  if (durEl && data.durationMin != null) durEl.value = data.durationMin;
+  if (data.departTime) {
+    const stEl = document.getElementById('f-start');
+    if (stEl) stEl.value = data.departTime;
+  }
+  if (data.fare != null) {
+    const costEl = document.getElementById('f-cost');
+    if (costEl) costEl.value = data.fare;
+    const catEl = document.getElementById('f-cat');
+    if (catEl) catEl.value = '交通費';
+  }
+}
+
+function transitSummaryText(data) {
+  let msg = 'NAVITIME の経路：';
+  if (data.departTime && data.arriveTime) msg += data.departTime + '発 → ' + data.arriveTime + '着／';
+  msg += '約' + data.durationMin + '分';
+  if (data.transitCount != null) msg += '／乗換 ' + data.transitCount + '回';
+  if (data.fare != null) msg += '／運賃 ' + yen(data.fare);
+  if (data.cached) msg += '（サーバーのキャッシュから取得）';
+  return msg;
+}
+
+/* 移動エディタ内の「経路を検索」：駅名が入っていれば駅名から、無ければ前後の予定から
+   検索し、出発時刻・所要時間・運賃をフォーム欄へ反映する（新規の移動でも使える） */
 async function fetchTransitDuration(id) {
   const note = document.getElementById('f-transit-note');
   const setNote = msg => { if (note) note.textContent = msg; };
   const t = getTrip(state.tripId); if (!t) return;
-  const item = t.data.items.find(i => i.id === id); if (!item) return;
-  const dayList = computeDay(t, item.date);
-  const ends = moveStayItems(t, dayList, id);
-  if (!ends) { setNote('移動の前後に予定（場所）が必要です。移動の前後に予定を追加してからお試しください。'); return; }
-  /* v2.21：座標が付いていない予定は、タイトルでジオコーダを試みて座標を補う。
-     成功したら予定に座標を保存するので、次回からはそのまま使える。
-     特定できなかった場合は、どの予定が原因かを具体的に表示する */
-  let coordsChanged = false;
-  for (const stay of [ends.from, ends.to]) {
-    if (hasCoords(stay)) continue;
-    if (!stay.title) { setNote('移動の前後の予定に場所の名前が入っていないため、経路を取得できません。'); return; }
-    setNote('「' + stay.title + '」の場所を特定しています…');
-    const g = await geocodeByTitle(stay.title);
-    if (!g) { setNote('「' + stay.title + '」の場所が特定できませんでした。予定の名前を駅名・施設名など具体的な名称にすると見つかりやすくなります。'); return; }
-    stay.lat = g.lat; stay.lng = g.lng;
-    coordsChanged = true;
+  const item = id ? t.data.items.find(i => i.id === id) : null;
+  const fromName = val('f-from-station'), toName = val('f-to-station');
+  let ep = null;
+  if (fromName || toName) {
+    if (!fromName || !toName) { setNote('出発駅と到着駅の両方を入力してください（空欄の場合は前後の予定から検索します）。'); return; }
+    setNote('駅の場所を特定しています…');
+    const a = await resolvePlaceCoords(fromName);
+    if (!a) { setNote('「' + fromName + '」の場所が特定できませんでした。駅名を確認してください。'); return; }
+    const b = await resolvePlaceCoords(toName);
+    if (!b) { setNote('「' + toName + '」の場所が特定できませんでした。駅名を確認してください。'); return; }
+    ep = { startLat: a.lat, startLng: a.lng, goalLat: b.lat, goalLng: b.lng };
+  } else if (item) {
+    const r = await resolveTransitEndpoints(t, item);
+    if (!r.ep) { setNote((r.error || '経路を取得できませんでした') + '。出発駅・到着駅を入力して検索することもできます。'); return; }
+    ep = r.ep;
+  } else {
+    setNote('出発駅と到着駅を入力してください（新規の移動では駅名から検索します）。'); return;
   }
-  if (coordsChanged) { t.updatedAt = Date.now(); save(); }
-  const ep = { startLat: ends.from.lat, startLng: ends.from.lng, goalLat: ends.to.lat, goalLng: ends.to.lng };
-  const computed = dayList.find(x => x.id === id);
-  const startMin = computed && computed._start != null ? computed._start : 540;
-  const startTime = item.date + 'T' + String(Math.floor(startMin / 60)).padStart(2, '0') + ':' + String(startMin % 60).padStart(2, '0') + ':00';
+  const date = item ? item.date : state.day;
+  if (!date) { setNote('日付が決まっていないため検索できません。'); return; }
+  let startMin = timeToMin(val('f-start'));
+  if (startMin == null && item) {
+    const c = computeDay(t, item.date).find(x => x.id === item.id);
+    startMin = c && c._start != null ? c._start : 540;
+  }
+  if (startMin == null) startMin = 540;
+  const startTime = date + 'T' + String(Math.floor(startMin / 60)).padStart(2, '0') + ':' + String(startMin % 60).padStart(2, '0') + ':00';
   setNote('取得中…');
   try {
-    const data = await apiPostJSON('/api/transit/route', { startLat: ep.startLat, startLng: ep.startLng, goalLat: ep.goalLat, goalLng: ep.goalLng, startTime });
+    const data = await callTransitRoute(ep, startTime);
     if (!data || data.durationMin == null) { setNote('経路を取得できませんでした。'); return; }
-    const durEl = document.getElementById('f-dur');
-    if (durEl) durEl.value = data.durationMin;
-    let msg = 'NAVITIME の経路：約' + data.durationMin + '分';
-    if (data.transitCount != null) msg += '／乗換 ' + data.transitCount + '回';
-    if (data.fare != null) {
-      const costEl = document.getElementById('f-cost');
-      if (costEl) costEl.value = data.fare;
-      const catEl = document.getElementById('f-cat');
-      if (catEl) catEl.value = '交通費';
-      msg += '／運賃 ' + yen(data.fare) + '（費用に反映しました）';
-    }
-    if (data.cached) msg += '（サーバーのキャッシュから取得）';
-    msg += '。保存すると予定に反映されます。';
-    setNote(msg);
+    applyTransitToForm(data);
+    editingTransitDetail = data;
+    const det = document.getElementById('f-transit-detail');
+    if (det) det.innerHTML = transitDetailHtml(data);
+    setNote(transitSummaryText(data) + '（出発時刻・所要時間・運賃を欄に反映しました。保存すると予定に反映されます）');
   } catch (e) {
     setNote('取得できませんでした。時間をおいてもう一度お試しください。');
   }
+}
+
+/* v2.24：保存後の自動取得。新規追加は常に、編集は「区間・日時が変わり、所要時間を
+   手で変えておらず、手動設定として保護（durAuto=false）もされていない」ときだけ */
+function maybeAutoFetchTransit(t, item, prevSig, prevTravelMin) {
+  if (!item || item.kind !== 'move' || (item.transport || '電車') !== '電車' || !transitEnabled()) return;
+  if (prevSig != null) {
+    if (item.durAuto === false) return;
+    if ((item.travelMin || 0) !== prevTravelMin) return;
+    if (transitSignature(t, item) === prevSig) return;
+  }
+  autoFetchTransit(t, item);
+}
+
+async function autoFetchTransit(t, item) {
+  const r = await resolveTransitEndpoints(t, item);
+  if (!r.ep) {
+    showToast('所要時間の自動取得ができませんでした：' + (r.error || '経路を取得できませんでした'), true);
+    return;
+  }
+  let data = null;
+  try { data = await callTransitRoute(r.ep, transitStartTimeStr(t, item)); } catch (e) { /* handled below */ }
+  if (!data || data.durationMin == null) {
+    showToast('所要時間の自動取得ができませんでした（経路が見つかりませんでした）', true);
+    return;
+  }
+  item.travelMin = data.durationMin;
+  item.durAuto = true;
+  if (data.fare != null) { item.cost = data.fare; item.category = '交通費'; }
+  if (data.departMin != null) item.startMin = data.departMin;
+  item.routeDetail = data;
+  item.transitSig = transitSignature(t, item);
+  t.updatedAt = Date.now();
+  save(); renderPlan();
+  showToast('所要時間を自動取得しました（' + (data.departTime ? data.departTime + '発／' : '') + '約' + data.durationMin + '分' + (data.fare != null ? '／運賃 ' + yen(data.fare) : '') + '）');
 }
 
 /* ----- 地図について -----

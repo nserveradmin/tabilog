@@ -967,8 +967,11 @@ func (s *Server) handleFlightLookup(w http.ResponseWriter, r *http.Request) {
 
 /* ---------- NAVITIME 連携（v2.18：電車の経路・所要時間、RapidAPI 経由） ----------
    RapidAPI の「NAVITIME Route (totalnavi)」を使う。Basic プランは無料・月500リクエスト
-   （ハードリミット）のため、同一区間・同日の結果は transit_cache に保存して再利用し、
-   上流へのリクエストを節約する。キーは env RAPIDAPI_KEY にだけ置く（クライアントに渡らない）。
+   （ハードリミット）のため、同一区間・日時（30分単位）の結果は transit_cache に保存して
+   再利用し、上流へのリクエストを節約する。キーは env RAPIDAPI_KEY にだけ置く
+   （クライアントに渡らない）。v2.24：summary.move の集計値に加え、sections から
+   出発/到着時刻・路線名・経由駅・区間内訳も正規化して返す。番線（start_platform）は
+   仕様上「電車時刻表データ利用時のみ出力」で、RapidAPI（平均データ）では返らない。
 
    レスポンスのマッピング根拠（NAVITIME API 2.0 仕様書の経路例・RapidAPI playground の
    パラメータ定義、および RapidAPI 経由の実利用例で確認）：
@@ -990,6 +993,28 @@ type transitResult struct {
 	TransitCount *int `json:"transitCount"`
 	DistanceM    *int `json:"distanceM"`
 	Cached       bool `json:"cached"`
+	/* v2.24：経路の詳細（出発・到着時刻、路線、経由駅、区間ごとの内訳）。
+	   取れない項目は空（JSON では省略または null）になる */
+	DepartTime string       `json:"departTime,omitempty"` // "HH:MM"
+	ArriveTime string       `json:"arriveTime,omitempty"` // "HH:MM"
+	DepartMin  *int         `json:"departMin"`            // 出発時刻（0時からの分）。取れない場合は null
+	Lines      []string     `json:"lines,omitempty"`      // 路線名（徒歩を除く、順序保持・重複なし）
+	Stations   []string     `json:"stations,omitempty"`   // 経由駅名（出発・乗換・到着＋途中駅）
+	Legs       []transitLeg `json:"legs,omitempty"`
+}
+
+/*
+v2.24：区間（point→point）ごとの内訳。Platform は乗車駅の番線で、NAVITIME が
+
+	時刻表データを使う場合のみ応答に含まれる（RapidAPI の平均データでは返らない）
+*/
+type transitLeg struct {
+	Line     string `json:"line"`
+	From     string `json:"from"`
+	To       string `json:"to"`
+	Depart   string `json:"depart,omitempty"`   // "HH:MM"
+	Arrive   string `json:"arrive,omitempty"`   // "HH:MM"
+	Platform string `json:"platform,omitempty"` // 応答に含まれている場合のみ
 }
 
 type navitimeResponse struct {
@@ -1000,17 +1025,53 @@ type navitimeResponse struct {
 				Distance     *float64           `json:"distance"`
 				TransitCount *int               `json:"transit_count"`
 				Fare         map[string]float64 `json:"fare"`
+				FromTime     string             `json:"from_time"`
+				ToTime       string             `json:"to_time"`
 			} `json:"move"`
 		} `json:"summary"`
 		Sections []struct {
-			Transport *struct {
+			Type          string `json:"type"` // "point" | "move"
+			Name          string `json:"name"` // point：駅名・地点名
+			StartPlatform string `json:"start_platform"`
+			GoalPlatform  string `json:"goal_platform"`
+			FromTime      string `json:"from_time"` // move：出発時刻（ISO）
+			ToTime        string `json:"to_time"`   // move：到着時刻（ISO）
+			LineName      string `json:"line_name"` // move：路線名（徒歩は「徒歩」）
+			Move          string `json:"move"`      // move：walk / local_train など
+			Transport     *struct {
+				Name       string `json:"name"`
+				SelfName   string `json:"self_name"`
 				FareDetail []struct {
 					Fare             float64 `json:"fare"`
 					DefaultExtraFare bool    `json:"default_extra_fare"`
 				} `json:"fare_detail"`
+				CallingAt []struct {
+					Name string `json:"name"`
+				} `json:"calling_at"`
 			} `json:"transport"`
 		} `json:"sections"`
 	} `json:"items"`
+}
+
+/* NAVITIME の日時文字列（"2019-10-01T08:01:00+09:00"）から "HH:MM" を取り出す */
+func hhmmOf(iso string) string {
+	if len(iso) >= 16 && iso[10] == 'T' {
+		return iso[11:16]
+	}
+	return ""
+}
+
+func minOfHHMM(s string) *int {
+	if len(s) != 5 {
+		return nil
+	}
+	h, err1 := strconv.Atoi(s[0:2])
+	m, err2 := strconv.Atoi(s[3:5])
+	if err1 != nil || err2 != nil || h < 0 || h > 47 || m < 0 || m > 59 {
+		return nil
+	}
+	v := h*60 + m
+	return &v
 }
 
 /*
@@ -1055,6 +1116,93 @@ func navitimeNormalize(body []byte) (transitResult, bool) {
 			res.Fare = &v
 		}
 	}
+	/* v2.24：sections から区間の内訳・路線・経由駅・出発/到着時刻を取り出す。
+	   sections は point（地点）と move（移動）が交互に並ぶ。point の name が駅名、
+	   move の line_name / transport が路線、from_time / to_time が区間の発着時刻。
+	   番線（start_platform）は時刻表データ利用時のみ含まれるため、ある場合だけ拾う */
+	type navPoint struct {
+		name, startPlatform, goalPlatform string
+	}
+	var lastPoint *navPoint
+	lineSeen := map[string]bool{}
+	appendStation := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || name == "start" || name == "goal" {
+			return
+		}
+		if n := len(res.Stations); n > 0 && res.Stations[n-1] == name {
+			return
+		}
+		if len(res.Stations) < 40 {
+			res.Stations = append(res.Stations, name)
+		}
+	}
+	for i, sec := range item.Sections {
+		if sec.Type == "point" {
+			p := navPoint{name: sec.Name, startPlatform: sec.StartPlatform, goalPlatform: sec.GoalPlatform}
+			lastPoint = &p
+			appendStation(sec.Name)
+			continue
+		}
+		if sec.Type != "move" {
+			continue
+		}
+		/* この move の到着 point（後続の最初の point） */
+		var nextPoint *navPoint
+		for j := i + 1; j < len(item.Sections); j++ {
+			if item.Sections[j].Type == "point" {
+				np := navPoint{name: item.Sections[j].Name, startPlatform: item.Sections[j].StartPlatform, goalPlatform: item.Sections[j].GoalPlatform}
+				nextPoint = &np
+				break
+			}
+		}
+		line := ""
+		if sec.Transport != nil && strings.TrimSpace(sec.Transport.SelfName) != "" {
+			line = sec.Transport.SelfName
+		} else if strings.TrimSpace(sec.LineName) != "" {
+			line = sec.LineName
+		} else if sec.Transport != nil {
+			line = sec.Transport.Name
+		}
+		if line == "" && sec.Move == "walk" {
+			line = "徒歩"
+		}
+		leg := transitLeg{Line: line, Depart: hhmmOf(sec.FromTime), Arrive: hhmmOf(sec.ToTime)}
+		if lastPoint != nil {
+			leg.From = lastPoint.name
+			leg.Platform = lastPoint.startPlatform
+		}
+		if nextPoint != nil {
+			leg.To = nextPoint.name
+		}
+		res.Legs = append(res.Legs, leg)
+		if line != "" && line != "徒歩" && !lineSeen[line] {
+			lineSeen[line] = true
+			res.Lines = append(res.Lines, line)
+		}
+		/* 途中駅（options=railway_calling_at 指定時に transport.calling_at に入る）を
+		   経由駅一覧へ、乗車駅と降車駅の間に入れる */
+		if sec.Transport != nil {
+			for _, ca := range sec.Transport.CallingAt {
+				if ca.Name != leg.From && ca.Name != leg.To {
+					appendStation(ca.Name)
+				}
+			}
+		}
+		if nextPoint != nil {
+			appendStation(nextPoint.name)
+		}
+	}
+	/* 全体の出発・到着時刻：summary.move を優先し、無ければ最初/最後の区間から取る */
+	res.DepartTime = hhmmOf(mv.FromTime)
+	res.ArriveTime = hhmmOf(mv.ToTime)
+	if res.DepartTime == "" && len(res.Legs) > 0 {
+		res.DepartTime = res.Legs[0].Depart
+	}
+	if res.ArriveTime == "" && len(res.Legs) > 0 {
+		res.ArriveTime = res.Legs[len(res.Legs)-1].Arrive
+	}
+	res.DepartMin = minOfHHMM(res.DepartTime)
 	return res, true
 }
 
@@ -1071,37 +1219,54 @@ func navitimeHost(base string) string {
 	return "navitime-route-totalnavi.p.rapidapi.com"
 }
 
+func (s *Server) navitimeGet(path, start, goal, startTime string, withCallingAt bool) ([]byte, int, error) {
+	u := s.navitimeBase + path + "?start=" + url.QueryEscape(start) + "&goal=" + url.QueryEscape(goal) +
+		"&start_time=" + url.QueryEscape(startTime) + "&limit=1"
+	if withCallingAt {
+		/* v2.24：経由する途中駅の一覧を得るため railway_calling_at を指定する */
+		u += "&options=railway_calling_at"
+	}
+	req, err := http.NewRequest("GET", u, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("X-RapidAPI-Key", s.rapidKey)
+	req.Header.Set("X-RapidAPI-Host", navitimeHost(s.navitimeBase))
+	resp, err := s.upstream.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, 0, err
+	}
+	return body, resp.StatusCode, nil
+}
+
 /*
 fetchNavitime は NAVITIME Route (totalnavi) の route_transit を呼ぶ。
 
 	RapidAPI 上のパスは /route_transit（実利用例で確認）。404 の場合のみ NAVITIME 直 API と
 	同じ /route/transit でも試す。戻り値は (本文, HTTPステータス, 通信エラー)。
+	v2.24：まず options=railway_calling_at 付きで呼び、200 以外なら（オプションが
+	受け付けられない場合に備えて）オプション無しで同じパスを再試行する。
 */
 func (s *Server) fetchNavitime(start, goal, startTime string) ([]byte, int, error) {
-	paths := []string{"/route_transit", "/route/transit"}
-	var body []byte
-	var status int
-	for i, p := range paths {
-		u := s.navitimeBase + p + "?start=" + url.QueryEscape(start) + "&goal=" + url.QueryEscape(goal) +
-			"&start_time=" + url.QueryEscape(startTime) + "&limit=1"
-		req, err := http.NewRequest("GET", u, nil)
+	body, status, err := s.navitimeGet("/route_transit", start, goal, startTime, true)
+	if err != nil {
+		return nil, 0, err
+	}
+	if status != http.StatusOK {
+		body, status, err = s.navitimeGet("/route_transit", start, goal, startTime, false)
 		if err != nil {
 			return nil, 0, err
 		}
-		req.Header.Set("X-RapidAPI-Key", s.rapidKey)
-		req.Header.Set("X-RapidAPI-Host", navitimeHost(s.navitimeBase))
-		resp, err := s.upstream.Do(req)
+	}
+	if status == http.StatusNotFound {
+		body, status, err = s.navitimeGet("/route/transit", start, goal, startTime, false)
 		if err != nil {
 			return nil, 0, err
-		}
-		body, err = io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		resp.Body.Close()
-		if err != nil {
-			return nil, 0, err
-		}
-		status = resp.StatusCode
-		if status != http.StatusNotFound || i == len(paths)-1 {
-			break
 		}
 	}
 	return body, status, nil
@@ -1299,8 +1464,12 @@ func (s *Server) handleTransitRoute(w http.ResponseWriter, r *http.Request) {
 		}
 		startDt = parsed
 	}
-	/* キャッシュ：座標を小数3桁に丸めた区間＋日付で引き、24時間以内の結果は再利用する */
-	key := transitCacheKey(*req.StartLat, *req.StartLng, *req.GoalLat, *req.GoalLng, startDt.Format("2006-01-02"))
+	/* キャッシュ：座標を小数3桁に丸めた区間＋日時で引く。v2.24 からは出発/到着時刻も
+	   返すため、日付だけでなく時刻もキーに含める。ただし分単位まで含めるとキャッシュが
+	   効かず月500件の上限を圧迫するので、時刻は30分単位に丸める（RapidAPI 版は平均時間
+	   ベースで、30分程度の差では経路・所要時間はほぼ変わらない）。24時間以内の結果は再利用 */
+	bucket := time.Date(startDt.Year(), startDt.Month(), startDt.Day(), startDt.Hour(), (startDt.Minute()/30)*30, 0, 0, jst)
+	key := transitCacheKey(*req.StartLat, *req.StartLng, *req.GoalLat, *req.GoalLng, bucket.Format("2006-01-02T15:04"))
 	var cachedBody string
 	var cachedAt int64
 	if err := s.db.QueryRow(`SELECT result, created_at FROM transit_cache WHERE cache_key=?`, key).Scan(&cachedBody, &cachedAt); err == nil &&
