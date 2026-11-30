@@ -1,5 +1,5 @@
 'use strict';
-/* TabiLog v2.20 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.21 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps連携（サーバー経由） / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
@@ -171,6 +171,13 @@ function setErr(id, msg) {
   el.classList.toggle('show', !!msg);
 }
 function setFormErr(id, msg) { setErr(id, msg); }
+/* v2.21：バリデーションエラー時に、最初のエラー欄へフォーカス（必要ならスクロール）する */
+function focusField(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  try { el.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (e) { /* ignore */ }
+  try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) { /* ignore */ } }
+}
 
 /* モーダルの入力下書き（閉じても消えないよう保持する） */
 const drafts = {};
@@ -705,6 +712,8 @@ function renderPlan() {
     (editable ? '<button onclick="closePlanMenu();openDuplicateModal(\'' + t.id + '\')">複製</button>' : '') +
     (isOwnerTrip ? '<button class="danger" onclick="closePlanMenu();askDeleteTrip(\'' + t.id + '\')">削除</button>' : '') +
     '</div></div></div>';
+  /* v2.21：計画タブから直接ほかの旅行へ切り替える導線（ホームに戻らなくてよい） */
+  h += '<button class="trip-switch" onclick="openTripPicker()"><span class="ts-label">旅行</span><span class="ts-name">' + esc(t.name || '無題の旅行') + '</span><span class="ts-action">切り替え ' + icon('chevD', 15) + '</span></button>';
   h += '<div class="card plan-info"><div class="kv"><span class="k">目的地</span><span class="v" style="overflow-wrap:anywhere">' + (t.destination ? esc(t.destination) : '未設定') + '</span></div>' +
     '<div class="kv"><span class="k">日程</span><span class="v">' + (t.start ? fmtDate(t.start) + ' 〜 ' + fmtDate(t.end) : '未設定') + '</span></div>' +
     (t.memo ? '<div class="plan-memo">' + esc(t.memo) + '</div>' : '') + '</div>';
@@ -719,6 +728,27 @@ function renderPlan() {
   /* サブタブ本文のラッパー（v2.16：PC レイアウトでサブタブごとに幅を変えるため） */
   h += '<div class="plan-body plan-body--' + state.sub + '">' + subHtml + '</div>';
   view.innerHTML = h;
+}
+/* v2.21：計画タブ内の旅行ピッカー。一覧から選ぶと state.tripId を切り替えて
+   そのまま計画タブを再描画する（サブタブの選択は維持する） */
+function openTripPicker() {
+  const list = trips.slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  openModal(modalHead('旅行を切り替える') +
+    (list.length
+      ? list.map(x => '<button class="picker-row" onclick="switchTripFromPlan(\'' + x.id + '\')">' +
+        '<span class="picker-main">' + esc(x.name || '無題の旅行') + (x.id === state.tripId ? '<span class="tag">表示中</span>' : '') + '</span>' +
+        '<span class="picker-sub">' + (x.destination ? esc(x.destination) + ' ／ ' : '') + (x.start ? fmtDate(x.start) + ' 〜 ' + fmtDate(x.end) : '日程未設定') + '</span></button>').join('')
+      : '<div class="progress-note">旅行がありません</div>') +
+    '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button></div>');
+}
+function switchTripFromPlan(id) {
+  closeModal();
+  if (!id || id === state.tripId) return;
+  selectTrip(id);
+  const t = getTrip(id);
+  const today = todayStr();
+  state.day = (t && t.start && today >= t.start && today <= (t.end || t.start)) ? today : (t ? t.start : null);
+  renderPlan();
 }
 function togglePlanMenu() {
   const w = document.getElementById('plan-menu-wrap');
@@ -751,7 +781,9 @@ function dayToolsHtml(t, editable) {
   if (places.length >= 2) btns += '<a class="btn ghost small" style="text-decoration:none" target="_blank" rel="noopener" href="' + mapsDirUrl(places) + '">この日のルートを開く</a>';
   else if (places.length === 1) btns += '<a class="btn ghost small" style="text-decoration:none" target="_blank" rel="noopener" href="' + mapsSearchUrl(places[0]) + '">Googleマップで開く</a>';
   if (editable && mapsEnabled() && items.some(i => i.kind === 'move')) btns += '<button class="btn ghost small" onclick="fetchAllMoveDurations()">移動時間をまとめて取得</button>';
-  if (editable && state.day === todayStr()) btns += '<button class="btn ghost small" onclick="openDelayModal()">遅延を反映</button>';
+  /* v2.21：遅延ボタンは当日以外でも常に表示し、当日でない日は押したときに用途を案内する
+     （従来は当日の日付でしか出ず、機能自体に気付けなかった） */
+  if (editable) btns += '<button class="btn ghost small" onclick="onDelayButton()">遅延を反映</button>';
   return btns ? '<div class="day-tools">' + btns + '</div>' : '';
 }
 function renderPlanSchedule(t, editable) {
@@ -815,9 +847,10 @@ function renderPlanCosts(t, editable) {
   h += settlementHtml(t);
   h += '</div>';
 
-  h += '<h2 class="sec">予定外の費用</h2>';
+  /* v2.21：見出し自体で「予定・移動に紐づかない費用」と分かる文言に変更し、補足も常時表示に */
+  h += '<h2 class="sec">その他の費用</h2>';
+  h += '<div class="progress-note">予定や移動に紐づかない費用（宿泊費など）はこちらに登録します。</div>';
   const exps = t.data.expenses.slice().sort((a, b) => String(a.date || '') < String(b.date || '') ? -1 : 1);
-  if (!exps.length) h += '<div class="progress-note">宿泊費など、予定に紐づかない費用はこちらに登録できます。</div>';
   let curDate = '__none__';
   exps.forEach(e => {
     if ((e.date || '') !== curDate) {
@@ -873,9 +906,10 @@ function renderPlanPacking(t) {
 function renderPlanDiscover(t) {
   if (placesEnabled()) {
     const prov = placesProvider();
+    /* v2.21：検索と候補リストの役割分担を初見でも分かる文言に明示する */
     const note = prov === 'yahoo'
-      ? 'Yahoo!ローカルサーチで検索します。気になる場所はそのままこの旅行の予定に追加できます。'
-      : 'Google Places で検索します。気になる場所はそのままこの旅行の予定に追加できます。';
+      ? 'スポット検索：Yahoo!ローカルサーチで場所を探します。見つけた場所は、そのまま予定に追加するか、下の候補リストに入れておけます。'
+      : 'スポット検索：Google Places で場所を探します。見つけた場所は、そのまま予定に追加するか、下の候補リストに入れておけます。';
     let h = '<div class="card"><label class="f" style="margin-top:0">エリア・キーワード</label>' +
       '<input type="text" id="d-q" placeholder="例：京都 観光スポット">' +
       '<div class="ferr" id="err-dq"></div>' +
@@ -891,11 +925,12 @@ function renderPlanDiscover(t) {
     if (prov === 'yahoo') h += yahooCreditHtml();
     return h;
   }
-  return '<div class="note-box">スポットは Googleマップで検索できます。気になる場所は下の候補リストに控えておくと、あとで予定に追加できます。</div>' +
+  /* v2.21：アプリ内検索が使えない環境では、検索が外部の Googleマップに飛ぶことを事前に明示する */
+  return '<div class="note-box">この環境ではアプリ内検索が使えないため、スポット検索は外部の Googleマップで開きます。見つけた場所は、下の候補リストに名前を控えておくと、あとで予定に追加できます。</div>' +
     '<div class="card"><label class="f" style="margin-top:0">エリア・キーワード</label>' +
     '<input type="text" id="d-q" placeholder="例：京都 観光スポット">' +
     '<div class="ferr" id="err-dq"></div>' +
-    '<button class="btn block" onclick="discoverSearch()">Googleマップで探す</button></div>' + aiRecommendHtml(t) + candidatesHtml(t);
+    '<button class="btn block" onclick="discoverSearch()">Googleマップで探す（外部サイトが開きます）</button></div>' + aiRecommendHtml(t) + candidatesHtml(t);
 }
 function setDay(d) { state.day = d; renderPlan(); }
 function moveItemPos(id, dir) {
@@ -935,10 +970,12 @@ function openTripEditor(id) {
     '<div class="row2"><div><label class="f">開始日</label><input type="date" id="f-start" value="' + esc(v('start')) + '"></div>' +
     '<div><label class="f">終了日</label><input type="date" id="f-end" value="' + esc(v('end')) + '"></div></div>' +
     '<div class="ferr" id="err-dates"></div>' +
-    (t ? '<label class="f">予算（円・任意）</label><input type="number" id="f-budget" min="0" inputmode="numeric" value="' + (t.budget || '') + '" placeholder="例：60000">' +
-    '<label class="f">メモ</label><textarea id="f-memo" placeholder="旅行のメモ">' + esc(v('memo')) + '</textarea>' : '') +
     '<label class="f">カバーのテーマ</label><input type="hidden" id="f-cover" value="' + esc(t ? coverOf(t) : draftVal(key, 'f-cover', 'sora')) + '">' +
     '<div class="cover-swatches">' + COVER_THEMES.map(th => '<button type="button" class="swatch cov-' + th.id + '" data-cover="' + th.id + '" onclick="pickCover(this)"><span>' + th.label + '</span></button>').join('') + '</div>' +
+    /* v2.21：作成時も予算・メモを入力できるようにした（従来は編集時のみ表示）。
+       保存先は編集と同じ budget / memo で、saveTrip が作成・編集共通で読み取る */
+    '<label class="f">予算（円・任意）</label><input type="number" id="f-budget" min="0" inputmode="numeric" value="' + esc(t ? (t.budget || '') : v('budget')) + '" placeholder="例：60000">' +
+    '<label class="f">メモ（任意）</label><textarea id="f-memo" placeholder="旅行のメモ">' + esc(v('memo')) + '</textarea>' +
     '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" id="trip-save" onclick="saveTrip(\'' + (id || '') + '\')">保存</button></div>',
     () => { if (!id) captureDraft(key, ['f-name', 'f-dest', 'f-start', 'f-end', 'f-budget', 'f-memo', 'f-cover']); });
   markCoverSwatches();
@@ -1298,6 +1335,8 @@ function askDeleteExpense(id) {
 function splitWithUiHtml(t, cur) {
   const names = payerCandidates(t);
   const sel = Array.isArray(cur) ? cur.filter(x => typeof x === 'string' && x) : [];
+  /* v2.21：候補に含まれない選択中の名前（過去に自由入力した名前など）もチップとして出す */
+  sel.forEach(n => { if (names.indexOf(n) < 0) names.push(n); });
   const mode = sel.length ? 'some' : 'all';
   return '<div id="sw-wrap" style="display:none">' +
     '<label class="f">割り勘の対象</label>' +
@@ -1306,10 +1345,40 @@ function splitWithUiHtml(t, cur) {
     '<div class="split-chips">' +
     '<button type="button" class="chip' + (mode === 'all' ? ' active' : '') + '" id="sw-mode-all" onclick="setSplitMode(\'all\')">全員</button>' +
     '<button type="button" class="chip' + (mode === 'some' ? ' active' : '') + '" id="sw-mode-some" onclick="setSplitMode(\'some\')">選ぶ</button></div>' +
-    '<div id="sw-chips" class="split-chips" style="margin-top:8px;display:' + (mode === 'some' ? '' : 'none') + '">' +
-    (names.length ? names.map(n => '<button type="button" class="chip sw-name' + (sel.indexOf(n) >= 0 ? ' active' : '') + '" data-name="' + esc(n) + '" onclick="toggleSplitName(this)">' + esc(n) + '</button>').join('') : '<span class="field-note">対象にできる人がまだいません（メンバー名や、支払った人に入れた名前が候補になります）</span>') +
+    '<div id="sw-chips" style="display:' + (mode === 'some' ? '' : 'none') + '">' +
+    '<div class="split-chips" id="sw-name-chips" style="margin-top:8px">' +
+    (names.length ? names.map(n => '<button type="button" class="chip sw-name' + (sel.indexOf(n) >= 0 ? ' active' : '') + '" data-name="' + esc(n) + '" onclick="toggleSplitName(this)">' + esc(n) + '</button>').join('') : '<span class="field-note">候補はまだありません。下の欄から名前を追加できます（メンバー名や「支払った人」に入れた名前も候補になります）</span>') +
+    '</div>' +
+    /* v2.21：候補にない名前をその場で入力して追加できるようにする */
+    '<div class="sw-addrow"><input type="text" id="sw-newname" placeholder="候補にない名前を入力（例：同行者の名前）">' +
+    '<button type="button" class="btn ghost small" onclick="addSplitName()">追加</button></div>' +
     '</div>' +
     '<div class="field-note">「選ぶ」のときは、選んだ人だけで割り勘します（支払った人は全額を立て替えとして計上）</div></div>';
+}
+/* v2.21：割り勘対象に自由入力の名前を追加する。同名のチップがあればそれを選択状態にする */
+function addSplitName() {
+  const inp = document.getElementById('sw-newname');
+  if (!inp) return;
+  const name = inp.value.trim();
+  if (!name) return;
+  const box = document.getElementById('sw-name-chips');
+  if (!box) return;
+  let chip = null;
+  box.querySelectorAll('.sw-name').forEach(b => { if (b.getAttribute('data-name') === name) chip = b; });
+  if (!chip) {
+    const note = box.querySelector('.field-note');
+    if (note) note.remove();
+    chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'chip sw-name';
+    chip.setAttribute('data-name', name);
+    chip.setAttribute('onclick', 'toggleSplitName(this)');
+    chip.textContent = name;
+    box.appendChild(chip);
+  }
+  chip.classList.add('active');
+  inp.value = '';
+  syncSplitWithHidden();
 }
 function markSplitMode() {
   const modeEl = document.getElementById('f-splitmode');
@@ -1426,7 +1495,8 @@ function candidatesHtml(t) {
   const shared = isSharedTrip(t);
   const list = t.data.candidates || [];
   let h = '<h2 class="sec">候補リスト</h2>';
-  if (!list.length) h += '<div class="progress-note">行きたい・食べたい場所を、まずここに放り込めます。日程が決まったら「予定に追加」でタイムラインへ移せます。</div>';
+  /* v2.21：候補リストの役割（行きたい場所のメモ置き場）を、空かどうかによらず常時表示する */
+  h += '<div class="progress-note">候補リストは「行きたい場所のメモ置き場」です。上のスポット検索や AI おすすめから追加したり、下のフォームから手入力でも追加できます。日程が決まったら「予定に追加」でタイムラインへ移せます。</div>';
   list.forEach(c => {
     h += '<div class="pack-item"><div class="nm">' + esc(c.title || '候補') + '<div class="memo">' + esc(genreOf(c)) + (c.memo ? ' ・ ' + esc(c.memo) : '') + (shared && c.byName ? ' ・ ' + esc(c.byName) : '') + '</div></div>' +
       (editable ? '<button class="btn ghost small" onclick="openCandidateToItem(\'' + c.id + '\')">予定に追加</button><button class="icon-btn" aria-label="削除" onclick="askDeleteCandidate(\'' + c.id + '\')">' + icon('x', 18) + '</button>' : '') + '</div>';
@@ -1936,7 +2006,7 @@ function renderSettings() {
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.20<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索（Yahoo!ローカルサーチ／Google Places、サーバー設定時）・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理画面（VPN専用ページ）／お問い合わせ／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
+    '<div class="trip-meta">TabiLog v2.21<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索（Yahoo!ローカルサーチ／Google Places、サーバー設定時）・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理画面（VPN専用ページ）／お問い合わせ／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
     '<div style="margin-top:10px;font-size:13px"><a href="privacy" style="color:var(--accent-dark)">プライバシーポリシー</a></div></div>';
 }
 async function reloadFromServer() {
@@ -2686,14 +2756,15 @@ async function fetchMoveDuration(id) {
   const item = t.data.items.find(i => i.id === id); if (!item) return;
   if (!guardEdit(t)) return;
   if (!travelModeFor(item.transport || '電車')) { showToast('この移動手段は所要時間の自動取得に対応していません', true); return; }
-  if (!moveEndpoints(computeDay(t, item.date), id)) { showToast('前後の予定（場所）がそろっていないため取得できません', true); return; }
+  /* v2.21：失敗理由が分かる文言にする（何が足りないかを具体的に示す） */
+  if (!moveEndpoints(computeDay(t, item.date), id)) { showToast('前後の予定（場所の名前）が必要です。移動の前後に、場所名のある予定を追加してください', true); return; }
   showToast('所要時間を取得しています');
   const r = await fetchDurationForItem(t, item);
   if (r.ok) {
     t.updatedAt = Date.now();
     save(); renderPlan();
     showToast(r.fare ? '所要時間を取得しました。運賃 ' + yen(r.fare.value) + ' を交通費に設定しました' : '所要時間を取得しました', !!r.fare);
-  } else showToast('所要時間を取得できませんでした', true);
+  } else showToast('所要時間を取得できませんでした。前後の予定の場所名が地図で見つかる表記か確認してください（駅名・施設名など具体的な名称が確実です）', true);
 }
 async function fetchAllMoveDurations() {
   const t = getTrip(state.tripId); if (!t) return;
@@ -2716,10 +2787,39 @@ async function fetchAllMoveDurations() {
    RapidAPI のキーはサーバーの env にだけ置き、ブラウザは TabiLog サーバーのプロキシ経由で呼ぶ。
    有効かどうかは /api/config の transitEnabled で判断する（キー自体はクライアントに渡らない）。
    NAVITIME は座標同士でしか検索できないため、移動の前後の予定（Directions の自動取得と同じ
-   「直前・直後の予定」）に座標が付いている場合にだけ使える。座標は「見つける」の検索結果から
-   追加した予定に付く（addPlaceToTrip / 候補経由で lat/lng を保存する）。
+   「直前・直後の予定」）の座標を使う。座標は「見つける」の検索結果から追加した予定に付く
+   （addPlaceToTrip / 候補経由で lat/lng を保存する）。v2.21 からは、座標が無い予定でも
+   タイトルでジオコーダ（/api/maps/geocode）を試みて座標を補い、成功したら予定に保存する。
    月500リクエストの上限があるため、サーバー側で同一区間・同日の結果をキャッシュしている。 */
 function transitEnabled() { return !!appConfig.transitEnabled; }
+/* v2.21：移動の直前・直後の予定について、データ本体（t.data.items の実体）を返す。
+   ジオコーダで補った座標を予定へ保存するため、computeDay のコピーではなく実体が必要 */
+function moveStayItems(t, dayList, itemId) {
+  const pos = dayList.findIndex(x => x.id === itemId);
+  if (pos < 0) return null;
+  let from = null, to = null;
+  for (let i = pos - 1; i >= 0; i--) { if (dayList[i].kind === 'stay') { from = t.data.items.find(x => x.id === dayList[i].id) || null; break; } }
+  for (let i = pos + 1; i < dayList.length; i++) { if (dayList[i].kind === 'stay') { to = t.data.items.find(x => x.id === dayList[i].id) || null; break; } }
+  if (!from || !to) return null;
+  return { from, to };
+}
+function hasCoords(x) { return !!x && typeof x.lat === 'number' && typeof x.lng === 'number' && isFinite(x.lat) && isFinite(x.lng); }
+/* v2.21：場所名から座標を引く（サーバーの /api/maps/geocode プロキシ経由。
+   Yahoo!ジオコーダまたは Google Geocoding）。取れたら {lat, lng}、
+   該当なし・機能未設定・通信失敗はいずれも null を返す */
+async function geocodeByTitle(title) {
+  if (!title) return null;
+  try {
+    const res = await apiFetch('/api/maps/geocode', { method: 'POST', body: JSON.stringify({ address: title }) });
+    if (!res.ok) return null;
+    const b = await res.json().catch(() => ({}));
+    /* Yahoo 側はサーバーで {status:"OK", lat, lng} に正規化済み。Google 側は生レスポンス形式 */
+    if (b && typeof b.lat === 'number' && typeof b.lng === 'number') return { lat: b.lat, lng: b.lng };
+    const loc = b && b.results && b.results[0] && b.results[0].geometry && b.results[0].geometry.location;
+    if (loc && typeof loc.lat === 'number' && typeof loc.lng === 'number') return { lat: loc.lat, lng: loc.lng };
+    return null;
+  } catch (e) { return null; }
+}
 /* 移動の直前・直後の予定を取り、両方に座標があれば {startLat,startLng,goalLat,goalLng} を返す */
 function moveCoordEndpoints(dayList, itemId) {
   const pos = dayList.findIndex(x => x.id === itemId);
@@ -2739,8 +2839,23 @@ async function fetchTransitDuration(id) {
   const t = getTrip(state.tripId); if (!t) return;
   const item = t.data.items.find(i => i.id === id); if (!item) return;
   const dayList = computeDay(t, item.date);
-  const ep = moveCoordEndpoints(dayList, id);
-  if (!ep) { setNote('座標のある予定同士の移動で使えます。「見つける」の検索結果から追加した予定には座標が付きます。'); return; }
+  const ends = moveStayItems(t, dayList, id);
+  if (!ends) { setNote('移動の前後に予定（場所）が必要です。移動の前後に予定を追加してからお試しください。'); return; }
+  /* v2.21：座標が付いていない予定は、タイトルでジオコーダを試みて座標を補う。
+     成功したら予定に座標を保存するので、次回からはそのまま使える。
+     特定できなかった場合は、どの予定が原因かを具体的に表示する */
+  let coordsChanged = false;
+  for (const stay of [ends.from, ends.to]) {
+    if (hasCoords(stay)) continue;
+    if (!stay.title) { setNote('移動の前後の予定に場所の名前が入っていないため、経路を取得できません。'); return; }
+    setNote('「' + stay.title + '」の場所を特定しています…');
+    const g = await geocodeByTitle(stay.title);
+    if (!g) { setNote('「' + stay.title + '」の場所が特定できませんでした。予定の名前を駅名・施設名など具体的な名称にすると見つかりやすくなります。'); return; }
+    stay.lat = g.lat; stay.lng = g.lng;
+    coordsChanged = true;
+  }
+  if (coordsChanged) { t.updatedAt = Date.now(); save(); }
+  const ep = { startLat: ends.from.lat, startLng: ends.from.lng, goalLat: ends.to.lat, goalLng: ends.to.lng };
   const computed = dayList.find(x => x.id === id);
   const startMin = computed && computed._start != null ? computed._start : 540;
   const startTime = item.date + 'T' + String(Math.floor(startMin / 60)).padStart(2, '0') + ':' + String(startMin % 60).padStart(2, '0') + ':00';
@@ -2791,7 +2906,8 @@ function notifyCardHtml() {
   const permLabel = perm === 'granted' ? '許可済み' : (perm === 'denied' ? '拒否されています（ブラウザの設定から許可してください）' : (perm === 'default' ? '未設定' : 'このブラウザは通知に対応していません'));
   const leadOpts = [10, 30, 60].map(m => '<option value="' + m + '"' + (s.leadMin === m ? ' selected' : '') + '>' + m + '分前</option>').join('');
   return '<div class="card"><h2 class="sec" style="margin-top:0">通知</h2>' +
-    '<div class="trip-meta">アプリを開いている間、今日の予定・移動と宿泊のチェックインが近づいたら通知します。</div>' +
+    /* v2.21：プッシュ通知ではないことを明確にする */
+    '<div class="trip-meta">これはプッシュ通知ではなく、アプリを開いている間だけ動作する通知です。今日の予定・移動と宿泊のチェックインが近づいたら通知します。アプリを閉じていると通知されません。</div>' +
     '<label class="checkline"><input type="checkbox" id="n-on"' + (s.on ? ' checked' : '') + ' onchange="onNotifyToggle()"><span>通知を受け取る</span></label>' +
     '<label class="f">何分前に通知するか</label><select id="n-lead" onchange="onNotifyLead()">' + leadOpts + '</select>' +
     '<div class="trip-meta" style="margin-top:10px">ブラウザの通知許可：' + permLabel + '</div>' +
@@ -2847,6 +2963,14 @@ function checkNotifications() {
 
 /* ---------- 遅延時の再計算・調整提案 ---------- */
 let delayProposal = null;
+/* v2.21：遅延ボタンは全日程で表示される。当日の予定以外では機能の用途を案内する */
+function onDelayButton() {
+  if (state.day !== todayStr()) {
+    showToast('遅延の反映は当日の予定に使う機能です。今日の日程を開くと使えます', true);
+    return;
+  }
+  openDelayModal();
+}
 function openDelayModal() {
   const t = getTrip(state.tripId);
   if (!guardEdit(t)) return;
@@ -3020,6 +3144,9 @@ async function fetchFlightInfo() {
 /* ---------- 認証画面 ---------- */
 let authMode = 'login';
 let authEmailKeep = '';
+/* v2.21：ログイン画面に残す案内文（登録後の自動ログイン失敗時などに使う。
+   トーストと違い、画面遷移後も理由が残る） */
+let authInfoMsg = '';
 function renderAuth(mode) {
   document.body.classList.add('noauth');
   const fr = document.getElementById('fab-root'); if (fr) fr.innerHTML = '';
@@ -3040,6 +3167,7 @@ function renderAuth(mode) {
       '<button class="auth-tab' + (!isLogin ? ' active' : '') + '" onclick="switchAuthMode(\'register\')">新規登録</button></div>';
   }
   h += '<div class="form-err" id="err-auth"></div>';
+  if (isLogin && authInfoMsg) h += '<div class="note-box" style="margin-bottom:12px">' + esc(authInfoMsg) + '</div>';
   if (isForgot) {
     h += '<label class="f">メールアドレス</label><input type="email" id="fg-email" autocomplete="email" value="' + esc(authEmailKeep) + '">' +
       '<div class="progress-note" id="fg-done" style="display:none"></div>' +
@@ -3052,6 +3180,7 @@ function renderAuth(mode) {
       (appConfig.googleEnabled ? '<a class="btn ghost block" style="text-decoration:none" href="' + serverBase() + '/auth/google/start">Googleでログイン</a>' : '');
   } else {
     h += '<label class="f">ニックネーム<span class="req">*</span></label><input type="text" id="rg-name" autocomplete="nickname">' +
+      '<div class="ferr" id="err-rg-name"></div>' +
       '<label class="f">メールアドレス<span class="req">*</span></label><input type="email" id="rg-email" autocomplete="email" value="' + esc(authEmailKeep) + '">' +
       '<div class="ferr" id="err-rg-email"></div>' +
       '<label class="f">パスワード<span class="req">*</span> <span class="hint">8文字以上</span></label><input type="password" id="rg-pass" autocomplete="new-password">' +
@@ -3067,6 +3196,7 @@ function renderAuth(mode) {
 function switchAuthMode(mode) {
   const em = document.getElementById('ac-email') || document.getElementById('rg-email') || document.getElementById('fg-email');
   if (em) authEmailKeep = em.value.trim();
+  authInfoMsg = '';
   renderAuth(mode);
 }
 async function doForgotPassword() {
@@ -3113,6 +3243,7 @@ async function doLogin() {
     if (!res.ok) { setFormErr('err-auth', body.error || 'ログインできませんでした。メールアドレスとパスワードを確認してください'); if (btn) btn.disabled = false; return; }
     setAuth(body.token, body.user);
     authEmailKeep = '';
+    authInfoMsg = '';
     await afterLogin();
   } catch (e) {
     setFormErr('err-auth', 'サーバーに接続できませんでした。通信環境を確認して、もう一度試してください');
@@ -3124,32 +3255,41 @@ async function doRegister() {
   const passEl = document.getElementById('rg-pass');
   const pass = passEl ? passEl.value : '';
   const agreeEl = document.getElementById('rg-agree');
-  setFormErr('err-auth', ''); setErr('err-rg-email', ''); setErr('err-rg-pass', ''); setErr('err-rg-agree', '');
-  let bad = false;
-  if (!nickname) { setFormErr('err-auth', 'ニックネームを入力してください'); bad = true; }
-  if (!email) { setErr('err-rg-email', 'メールアドレスを入力してください'); bad = true; }
-  else if (!validEmail(email)) { setErr('err-rg-email', 'メールアドレスの形式が正しくありません'); bad = true; }
-  if (!pass) { setErr('err-rg-pass', 'パスワードを入力してください'); bad = true; }
-  else if (pass.length < 8) { setErr('err-rg-pass', 'パスワードは8文字以上で入力してください'); bad = true; }
-  if (!agreeEl || !agreeEl.checked) { setErr('err-rg-agree', '利用規約・プライバシーポリシーへの同意が必要です'); bad = true; }
-  if (bad) return;
+  /* v2.21：エラーは各入力欄の下に統一し、最初のエラー欄にフォーカスする */
+  setFormErr('err-auth', ''); setErr('err-rg-name', ''); setErr('err-rg-email', ''); setErr('err-rg-pass', ''); setErr('err-rg-agree', '');
+  let firstBad = '';
+  if (!nickname) { setErr('err-rg-name', 'ニックネームを入力してください'); firstBad = firstBad || 'rg-name'; }
+  if (!email) { setErr('err-rg-email', 'メールアドレスを入力してください'); firstBad = firstBad || 'rg-email'; }
+  else if (!validEmail(email)) { setErr('err-rg-email', 'メールアドレスの形式が正しくありません'); firstBad = firstBad || 'rg-email'; }
+  if (!pass) { setErr('err-rg-pass', 'パスワードを入力してください'); firstBad = firstBad || 'rg-pass'; }
+  else if (pass.length < 8) { setErr('err-rg-pass', 'パスワードは8文字以上で入力してください'); firstBad = firstBad || 'rg-pass'; }
+  if (!agreeEl || !agreeEl.checked) { setErr('err-rg-agree', '利用規約・プライバシーポリシーへの同意が必要です'); firstBad = firstBad || 'rg-agree'; }
+  if (firstBad) { focusField(firstBad); return; }
   const btn = document.getElementById('rg-btn');
   if (btn) btn.disabled = true;
   try {
     const res = await apiFetch('/api/auth/register', { method: 'POST', body: JSON.stringify({ nickname, email, password: pass, agree: true }) });
     const body = await res.json().catch(() => ({}));
-    if (!res.ok) { setFormErr('err-auth', body.error || '登録できませんでした'); if (btn) btn.disabled = false; return; }
+    if (!res.ok) {
+      /* サーバー側のエラーも、メールアドレスに関するものはメール欄の下に出す */
+      if (body.error && body.error.indexOf('メール') >= 0) { setErr('err-rg-email', body.error); focusField('rg-email'); }
+      else setFormErr('err-auth', body.error || '登録できませんでした');
+      if (btn) btn.disabled = false;
+      return;
+    }
     const lr = await apiFetch('/api/auth/login', { method: 'POST', body: JSON.stringify({ email, password: pass }) });
     const lb = await lr.json().catch(() => ({}));
     if (lr.ok) {
       setAuth(lb.token, lb.user);
       authEmailKeep = '';
+      authInfoMsg = '';
       await afterLogin();
       showToast('登録しました');
     } else {
+      /* v2.21：自動ログインに失敗した場合は、トーストではなくログイン画面に理由を残す */
       authEmailKeep = email;
+      authInfoMsg = '登録が完了しました。自動ログインできなかったため、登録したメールアドレスとパスワードでログインしてください。';
       renderAuth('login');
-      showToast('登録しました。ログインしてください');
     }
   } catch (e) {
     setFormErr('err-auth', 'サーバーに接続できませんでした。通信環境を確認して、もう一度試してください');

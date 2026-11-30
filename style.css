@@ -99,7 +99,24 @@ div.wx-line .wx-vals{justify-content:flex-start}
 .cover-swatches{display:flex;gap:8px;flex-wrap:nowrap;margin-top:2px}
 .swatch{position:relative;height:38px;border-radius:12px;border:2px solid transparent;cursor:pointer;padding:0;overflow:hidden;flex:1 1 0;min-width:0}
 .swatch span{position:absolute;left:0;right:0;bottom:3px;font-size:10.5px;font-weight:700;color:#fff;text-shadow:0 1px 4px rgba(30,41,59,.4);text-align:center}
-.swatch.sel{border-color:var(--accent-dark);box-shadow:0 0 0 2px var(--accent-soft)}
+/* v2.21：選択中スウォッチの見分けを強くする（太めのアウトライン＋白フチ＋チェック印） */
+.swatch.sel{border-color:var(--accent-dark);box-shadow:0 0 0 2px #fff,0 0 0 4.5px var(--accent)}
+.swatch.sel::after{content:'✓';position:absolute;top:3px;right:3px;width:17px;height:17px;border-radius:50%;background:var(--accent);color:#fff;font-size:11px;font-weight:700;line-height:17px;text-align:center;box-shadow:0 1px 4px rgba(30,41,59,.35)}
+
+/* ----- 計画タブの旅行切り替え（v2.21） ----- */
+.trip-switch{display:flex;align-items:center;gap:9px;width:100%;background:var(--surface);border:none;border-radius:14px;box-shadow:var(--shadow-sm);padding:11px 14px;margin-bottom:12px;cursor:pointer;text-align:left;color:var(--text)}
+.trip-switch .ts-label{font-size:11px;font-weight:700;color:var(--sub);letter-spacing:.04em;flex:0 0 auto}
+.trip-switch .ts-name{font-size:14.5px;font-weight:700;flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.trip-switch .ts-action{display:inline-flex;align-items:center;gap:2px;font-size:12.5px;font-weight:700;color:var(--accent-dark);flex:0 0 auto}
+.picker-row{display:block;width:100%;background:none;border:none;border-bottom:1px solid var(--line);padding:12px 2px;cursor:pointer;text-align:left;color:var(--text)}
+.picker-row:last-of-type{border-bottom:none}
+.picker-row .picker-main{display:flex;align-items:center;gap:8px;font-size:15px;font-weight:700}
+.picker-row .picker-sub{display:block;font-size:12.5px;color:var(--sub);margin-top:3px}
+
+/* ----- 割り勘対象の自由入力（v2.21） ----- */
+.sw-addrow{display:flex;gap:8px;margin-top:10px}
+.sw-addrow input{flex:1 1 auto;min-width:0}
+.sw-addrow .btn{flex:0 0 auto}
 
 /* ----- ボタン ----- */
 .btn{display:inline-block;border:none;background:var(--accent);color:#fff;border-radius:999px;padding:12px 22px;font-size:14px;font-weight:700;cursor:pointer;text-align:center;line-height:1.3;box-shadow:0 4px 12px rgba(21,163,184,.28)}

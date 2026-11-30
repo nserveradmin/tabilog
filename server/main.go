@@ -828,6 +828,14 @@ func (s *Server) handleMapsDirections(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMapsGeocode(w http.ResponseWriter, r *http.Request) {
+	/* v2.21：プロバイダ切替（places と同じ優先順位）。YAHOO_APP_ID があれば
+	   Yahoo!ジオコーダで場所名→座標を返し、なければ従来の Google Geocoding
+	   プロキシ（生レスポンスをそのまま返す）。クライアントは NAVITIME の経路
+	   検索で座標が無い予定の座標を補うために使う。 */
+	if s.yahooAppID != "" {
+		s.handleGeocodeYahoo(w, r)
+		return
+	}
 	if !s.proxyPre(w, r, s.mapsKey) {
 		return
 	}
@@ -845,6 +853,96 @@ func (s *Server) handleMapsGeocode(w http.ResponseWriter, r *http.Request) {
 	}
 	u := "https://maps.googleapis.com/maps/api/geocode/json?language=ja&address=" + url.QueryEscape(addr) + "&key=" + url.QueryEscape(s.mapsKey)
 	s.proxyGet(w, u)
+}
+
+/* ---------- Yahoo!ジオコーダ連携（v2.21：場所名→座標） ----------
+   公式リファレンス（https://developer.yahoo.co.jp/webapi/map/openlocalplatform/v1/geocoder.html）
+   で確認した形式：
+   - GET https://map.yahooapis.jp/geocode/V1/geoCoder?appid=...&query=<住所・場所名>&output=json
+   - 応答は YDF 形式の JSON で、ResultInfo（Status=200 が正常）＋ Feature 配列
+   - Feature.Geometry.Coordinates は「経度,緯度」の順のカンマ区切り文字列
+   - 該当なしはエラーコード 204（HTTP ステータスまたは Error オブジェクトで返る）
+   クライアントには最初の Feature の座標だけを {status:"OK", lat, lng} で返し、
+   該当なしは {status:"ZERO_RESULTS"} を返す（Google Geocoding のステータス名に合わせる）。 */
+
+// yahooGeocodeNormalize はジオコーダの生レスポンスから最初の Feature の座標を取り出す。
+// 戻り値：(結果マップ, 該当ありか)。エラー応答・パース失敗は該当なしとは区別するため
+// ok=false かつ zero=false を返す。
+func yahooGeocodeNormalize(body []byte) (map[string]interface{}, bool, bool) {
+	var yr yolpResponse
+	if err := json.Unmarshal(body, &yr); err != nil {
+		return nil, false, false
+	}
+	if yr.Error != nil {
+		if yr.Error.Code == 204 {
+			return map[string]interface{}{"status": "ZERO_RESULTS"}, true, false
+		}
+		return nil, false, false
+	}
+	if yr.ResultInfo.Status == 204 {
+		return map[string]interface{}{"status": "ZERO_RESULTS"}, true, false
+	}
+	if yr.ResultInfo.Status != 0 && yr.ResultInfo.Status != 200 {
+		return nil, false, false
+	}
+	for _, f := range yr.Feature {
+		parts := strings.Split(f.Geometry.Coordinates, ",")
+		if len(parts) != 2 {
+			continue
+		}
+		lng, errLng := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
+		lat, errLat := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
+		if errLng != nil || errLat != nil {
+			continue
+		}
+		return map[string]interface{}{"status": "OK", "lat": lat, "lng": lng}, true, true
+	}
+	return map[string]interface{}{"status": "ZERO_RESULTS"}, true, false
+}
+
+func (s *Server) handleGeocodeYahoo(w http.ResponseWriter, r *http.Request) {
+	if !s.proxyPre(w, r, s.yahooAppID) {
+		return
+	}
+	var req struct {
+		Address string `json:"address"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "リクエストが不正です")
+		return
+	}
+	addr := strings.TrimSpace(req.Address)
+	if addr == "" {
+		writeErr(w, http.StatusBadRequest, "住所を入力してください")
+		return
+	}
+	u := s.yahooBase + "/geocode/V1/geoCoder?appid=" + url.QueryEscape(s.yahooAppID) +
+		"&query=" + url.QueryEscape(addr) + "&output=json&results=1"
+	resp, err := s.upstream.Get(u)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "外部サービスに接続できませんでした")
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == 204 {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ZERO_RESULTS"})
+		return
+	}
+	if resp.StatusCode != http.StatusOK {
+		writeErr(w, http.StatusBadGateway, "外部サービスでエラーが発生しました")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "外部サービスでエラーが発生しました")
+		return
+	}
+	out, ok, _ := yahooGeocodeNormalize(body)
+	if !ok {
+		writeErr(w, http.StatusBadGateway, "外部サービスでエラーが発生しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleFlightLookup(w http.ResponseWriter, r *http.Request) {
