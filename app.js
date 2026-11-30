@@ -1,5 +1,5 @@
 'use strict';
-/* TabiLog v2.21 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.22 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps連携（サーバー経由） / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
@@ -500,7 +500,9 @@ function calcSettlement(t) {
 }
 function settlementHtml(t) {
   const s = calcSettlement(t);
-  let h = '<div class="divider" style="margin-top:14px"><h2 class="sec" style="margin-top:0">精算（割り勘）</h2>';
+  let h = '<div class="divider" style="margin-top:14px"><h2 class="sec" style="margin-top:0">精算（割り勘）</h2>' +
+    /* v2.22：精算に反映するには「支払った人」が必要であることを明示する */
+    '<div class="trip-meta">精算に反映するには、各費用で「支払った人」の入力が必要です。</div>';
   if (!s.total) {
     h += '<div class="trip-meta">割り勘対象の費用がありません。費用や予定の費用で「割り勘する」を選ぶと、ここに精算結果が表示されます。</div>';
   } else if (s.people.length < 2) {
@@ -1169,6 +1171,7 @@ function openItemEditor(id, kind) {
     '<datalist id="payer-list">' + payerCandidates(t).map(n => '<option value="' + esc(n) + '">').join('') + '</datalist>' +
     '<div class="field-note">同じ名前で入力すると自動で集計されます</div>' +
     '<label class="checkline"><input type="checkbox" id="f-split" onchange="toggleSplitWithWrap()"' + (it && it.split ? ' checked' : '') + '><span>この費用を割り勘する</span></label>' +
+    '<div class="field-note" id="split-payer-note" style="display:none">割り勘を精算に反映するには「支払った人」の入力が必要です。</div>' +
     splitWithUiHtml(t, it ? it.splitWith : []) +
     '<label class="f">メモ</label><textarea id="f-memo" placeholder="予約情報など">' + esc(dv('f-memo', it ? it.memo : '')) + '</textarea>' +
     (it ? '<label class="checkline"><input type="checkbox" id="f-done"' + (it.done ? ' checked' : '') + ' onchange="if(this.checked){var s=document.getElementById(\'f-skip\');if(s)s.checked=false}"><span>完了にする</span></label>' +
@@ -1286,6 +1289,7 @@ function openExpenseEditor(id) {
     '<datalist id="payer-list">' + payerCandidates(t).map(n => '<option value="' + esc(n) + '">').join('') + '</datalist>' +
     '<div class="field-note">同じ名前で入力すると自動で集計されます</div>' +
     '<label class="checkline"><input type="checkbox" id="f-split" onchange="toggleSplitWithWrap()"' + (e ? (e.split ? ' checked' : '') : ' checked') + '><span>この費用を割り勘する</span></label>' +
+    '<div class="field-note" id="split-payer-note" style="display:none">割り勘を精算に反映するには「支払った人」の入力が必要です。</div>' +
     splitWithUiHtml(t, e ? e.splitWith : []) +
     '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" onclick="saveExpense(\'' + (id || '') + '\')">保存</button></div>',
     () => { if (!e) captureDraft(dkey, ['f-title', 'f-amount', 'f-cat', 'f-payer', 'f-date']); });
@@ -1402,6 +1406,9 @@ function toggleSplitWithWrap() {
   const cb = document.getElementById('f-split');
   const wrap = document.getElementById('sw-wrap');
   if (wrap) wrap.style.display = (cb && cb.checked) ? '' : 'none';
+  /* v2.22：割り勘を付けたときは「支払った人」が精算に必須であることを注記する */
+  const note = document.getElementById('split-payer-note');
+  if (note) note.style.display = (cb && cb.checked) ? '' : 'none';
   markSplitMode();
 }
 function readSplitWith() {
@@ -2006,7 +2013,7 @@ function renderSettings() {
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.21<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索（Yahoo!ローカルサーチ／Google Places、サーバー設定時）・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理画面（VPN専用ページ）／お問い合わせ／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
+    '<div class="trip-meta">TabiLog v2.22<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索（Yahoo!ローカルサーチ／Google Places、サーバー設定時）・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理画面（VPN専用ページ）／お問い合わせ／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
     '<div style="margin-top:10px;font-size:13px"><a href="privacy" style="color:var(--accent-dark)">プライバシーポリシー</a></div></div>';
 }
 async function reloadFromServer() {
@@ -2350,7 +2357,7 @@ function inviteLinkUrl(token) {
 function inviteLinksHtml(t) {
   const links = inviteLinksCache[t.id];
   let h = '<div class="divider"><h2 class="sec" style="margin-top:0">招待リンク</h2>' +
-    '<div class="trip-meta">リンクを知っている人が、ログイン後にそのまま参加できます。</div>' +
+    '<div class="trip-meta">リンクを知っている人が、ログイン後にそのまま参加できます。管理者の招待はメールアドレス指定から行えます。</div>' +
     '<label class="f">役割</label><select id="invl-role"><option value="viewer">閲覧者</option><option value="editor">編集者</option></select>' +
     '<div class="ferr" id="err-invl"></div>' +
     '<button class="btn ghost-accent block" id="invl-btn" onclick="createInviteLink(\'' + t.id + '\')">リンクを発行</button>' +
@@ -2668,7 +2675,7 @@ function placeCardHtml(r, i) {
   const canCand = !!(tt && canEditTrip(tt));
   return '<div class="card"><div class="trip-name" style="font-size:15px">' + esc(r.name || '') + '</div>' +
     '<div class="trip-meta">' + esc(r.formatted_address || '') + '<br>' + esc(rating) + '</div>' +
-    '<button class="btn ghost small" style="margin-top:8px" onclick="openAddPlaceModal(' + i + ')">旅行に追加</button>' +
+    '<button class="btn ghost small" style="margin-top:8px" onclick="openAddPlaceModal(' + i + ')">予定に追加</button>' +
     (canCand ? '<button class="btn ghost small" style="margin-top:8px" onclick="addPlaceToCandidates(' + i + ')">候補に入れる</button>' : '') + '</div>';
 }
 function openAddPlaceModal(i) {
@@ -2676,7 +2683,7 @@ function openAddPlaceModal(i) {
   const t = getTrip(state.tripId);
   if (!t) { showToast('先に旅行を選んでください'); return; }
   if (!guardEdit(t)) return;
-  openModal(modalHead('旅行に追加') +
+  openModal(modalHead('予定に追加') +
     '<div class="trip-name" style="font-size:15px">' + esc(r.name || '') + '</div>' +
     '<div class="trip-meta">' + esc(r.formatted_address || '') + '</div>' +
     '<div class="form-err" id="err-addplace"></div>' +
@@ -2727,17 +2734,19 @@ function moveEndpoints(dayList, itemId) {
   if (!origin || !destination) return null;
   return { origin, destination };
 }
-/* 戻り値：{ok:bool, fare:{value,text}|null}。Directions の route に fare が含まれていれば費用にも反映する */
+/* 戻り値：{ok:bool, fare:{value,text}|null, reason:string|null}。Directions の route に fare が含まれていれば費用にも反映する。
+   reason は失敗理由の分類（v2.22：まとめて取得の内訳表示用）。'mode'＝自動取得に対応していない移動手段、
+   'endpoints'＝前後の予定（場所名のある予定）がない、'notfound'＝経路が見つからない、'error'＝通信エラー */
 function fetchDurationForItem(trip, item) {
   const mode = travelModeFor(item.transport || '電車');
-  if (!mode) return Promise.resolve({ ok: false, fare: null });
+  if (!mode) return Promise.resolve({ ok: false, fare: null, reason: 'mode' });
   const dayList = computeDay(trip, item.date);
   const ep = moveEndpoints(dayList, item.id);
-  if (!ep) return Promise.resolve({ ok: false, fare: null });
+  if (!ep) return Promise.resolve({ ok: false, fare: null, reason: 'endpoints' });
   return apiPostJSON('/api/maps/directions', { origin: ep.origin, destination: ep.destination, mode }).then(data => {
-    if (!data || data.status !== 'OK' || !data.routes || !data.routes.length) return { ok: false, fare: null };
+    if (!data || data.status !== 'OK' || !data.routes || !data.routes.length) return { ok: false, fare: null, reason: 'notfound' };
     const leg = data.routes[0].legs && data.routes[0].legs[0];
-    if (!leg || !leg.duration) return { ok: false, fare: null };
+    if (!leg || !leg.duration) return { ok: false, fare: null, reason: 'notfound' };
     item.travelMin = Math.max(1, Math.round(leg.duration.value / 60));
     item.durAuto = true;
     if (leg.distance) item.distanceKm = Math.round(leg.distance.value / 100) / 10;
@@ -2749,7 +2758,7 @@ function fetchDurationForItem(trip, item) {
       item.category = '交通費';
     }
     return { ok: true, fare };
-  }).catch(() => ({ ok: false, fare: null }));
+  }).catch(() => ({ ok: false, fare: null, reason: 'error' }));
 }
 async function fetchMoveDuration(id) {
   const t = getTrip(state.tripId); if (!t) return;
@@ -2766,6 +2775,13 @@ async function fetchMoveDuration(id) {
     showToast(r.fare ? '所要時間を取得しました。運賃 ' + yen(r.fare.value) + ' を交通費に設定しました' : '所要時間を取得しました', !!r.fare);
   } else showToast('所要時間を取得できませんでした。前後の予定の場所名が地図で見つかる表記か確認してください（駅名・施設名など具体的な名称が確実です）', true);
 }
+/* v2.22：まとめて取得のスキップ理由の文言（個別取得の案内文言と揃える） */
+const MOVE_SKIP_REASONS = {
+  mode: '自動取得に対応していない移動手段です',
+  endpoints: '前後の予定（場所名のある予定）がないため取得できません',
+  notfound: '場所名から経路が見つかりませんでした',
+  error: '通信エラーで取得できませんでした'
+};
 async function fetchAllMoveDurations() {
   const t = getTrip(state.tripId); if (!t) return;
   if (!guardEdit(t)) return;
@@ -2773,14 +2789,34 @@ async function fetchAllMoveDurations() {
   const targets = dayItems(t, state.day).filter(i => i.kind === 'move' && i.durAuto !== false);
   if (!targets.length) { showToast('取得できる移動がありません'); return; }
   showToast('移動時間を取得しています');
-  let done = 0, skipped = 0, fares = 0;
+  const computed = computeDay(t, state.day);
+  let done = 0, fares = 0;
+  const skips = [];
   for (const item of targets) {
     const r = await fetchDurationForItem(t, item);
-    if (r.ok) { done++; if (r.fare) fares++; } else skipped++;
+    if (r.ok) { done++; if (r.fare) fares++; }
+    else {
+      const c = computed.find(x => x.id === item.id);
+      const label = (c && c._start != null ? fmtMin(c._start) + ' ' : '') + (item.transport || '電車') + 'の移動' + (item.title ? '（' + item.title + '）' : '');
+      skips.push({ label, reason: r.reason || 'notfound' });
+    }
   }
   if (done) t.updatedAt = Date.now();
   save(); renderPlan();
-  showToast('取得 ' + done + '件／スキップ ' + skipped + '件' + (fares ? '／運賃も取得 ' + fares + '件' : ''), true);
+  if (!skips.length) { showToast('取得 ' + done + '件' + (fares ? '／運賃も取得 ' + fares + '件' : '')); return; }
+  /* v2.22：スキップした移動は、理由の内訳が分かる結果モーダルで表示する（件数だけにしない） */
+  const groups = {};
+  skips.forEach(s => { (groups[s.reason] = groups[s.reason] || []).push(s.label); });
+  let h = modalHead('移動時間の取得結果') +
+    '<div class="trip-meta">取得 ' + done + '件／スキップ ' + skips.length + '件' + (fares ? '／運賃も取得 ' + fares + '件' : '') + '</div>' +
+    '<h3 style="font-size:15px;margin:16px 0 4px">スキップした移動と理由</h3>';
+  Object.keys(MOVE_SKIP_REASONS).forEach(k => {
+    if (!groups[k]) return;
+    h += '<div style="margin-top:10px"><div class="field-note" style="font-weight:600">' + MOVE_SKIP_REASONS[k] + '（' + groups[k].length + '件）</div>' +
+      '<div style="font-size:14px;line-height:1.8">' + groups[k].map(l => '・' + esc(l)).join('<br>') + '</div></div>';
+  });
+  h += '<div class="actions"><button class="btn" onclick="closeModal()">閉じる</button></div>';
+  openModal(h);
 }
 
 /* ---------- NAVITIME 連携（v2.18：電車の所要時間・乗り換え・運賃、サーバープロキシ経由） ----------
@@ -2981,6 +3017,8 @@ function openDelayModal() {
     '<div class="ferr" id="err-delay"></div>' +
     '<div id="dl-result"></div>' +
     '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" onclick="calcDelayProposal()">提案を計算</button></div>');
+  /* v2.22：開いた直後に初期値（15分）の提案を表示しておく */
+  calcDelayProposal();
 }
 /* チェーンを再シミュレーションする。固定（startMin）は動かさず、未開始の先頭だけ遅れ分を加える */
 function simulateShift(items, nowMin, delayMin, shortenMap) {
