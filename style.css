@@ -209,7 +209,7 @@ textarea{min-height:64px;resize:vertical}
 .modal h3{margin:0;font-size:17px;line-height:1.4}
 .modal .m-close{background:none;border:none;color:var(--sub);cursor:pointer;padding:2px;line-height:0;flex:0 0 auto}
 .modal .m-close svg{width:22px;height:22px}
-.modal .actions{display:flex;gap:10px;margin-top:22px}
+.modal .actions{display:flex;gap:10px;margin-top:22px;position:sticky;bottom:calc(-28px - env(safe-area-inset-bottom));margin-bottom:calc(-28px - env(safe-area-inset-bottom));padding:10px 0 calc(28px + env(safe-area-inset-bottom));background:var(--surface);box-shadow:0 -10px 14px -12px rgba(30,41,59,.28);z-index:2}
 .modal .actions .btn{flex:1}
 .modal .body-text{font-size:14px;line-height:1.75;margin-top:10px}
 @media (min-width:640px){.modal-bg{align-items:center}.modal{border-radius:22px}}

@@ -1,5 +1,5 @@
 'use strict';
-/* TabiLog v2.27 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.28 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps連携（サーバー経由） / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
@@ -957,7 +957,7 @@ function wxLineHtml(t) {
   const d = w.days.find(x => x.date === state.day);
   /* v2.27：選択日の予報がない場合は、別日の天気をその日のものとして出さない */
   if (!d) return '<div class="wx-line" id="wx-line"><span>' + esc(w.placeName || t.destination) + '　' + fmtDate(state.day) + '：予報はまだ出ていません（約16日先まで）</span><button class="wx-re" onclick="fetchWeather(\'' + t.id + '\')">更新</button></div>';
-  return '<div class="wx-line" id="wx-line"><span class="wx-main">' + esc(w.placeName || t.destination) + '　' + fmtDate(d.date) + '：' + wxLabel(d.code) + '</span>' +
+  return '<div class="wx-line" id="wx-line"><span class="wx-main">' + esc(w.placeName || t.destination) + '　' + fmtDate(d.date) + '：' + wxLabel(d.code) + (w.fetchedOn ? '（' + fmtDate(w.fetchedOn) + '取得）' : '') + '</span>' +
     '<span class="wx-vals"><span>' + (d.tmax != null ? Math.round(d.tmax) + '°' : '--') + ' / ' + (d.tmin != null ? Math.round(d.tmin) + '°' : '--') + '</span>' +
     (d.pop != null ? '<span class="wx-pop">降水 ' + d.pop + '%</span>' : '') +
     '<button class="wx-re" onclick="fetchWeather(\'' + t.id + '\')">更新</button></span></div>';
@@ -971,6 +971,9 @@ function dayToolsHtml(t, editable) {
   if (editable && mapsEnabled() && items.some(i => i.kind === 'move')) btns += '<button class="btn ghost small" onclick="fetchAllMoveDurations()">移動時間をまとめて取得</button>';
   /* v2.21：遅延ボタンは当日以外でも常に表示し、当日でない日は押したときに用途を案内する
      （従来は当日の日付でしか出ず、機能自体に気付けなかった） */
+  /* v2.28：旅行中に別の日を見ているときは「今日」へ戻れるようにする */
+  const tdStr = todayStr();
+  if (t.start && t.end && tdStr >= t.start && tdStr <= t.end && state.day && state.day !== tdStr) btns += '<button class="btn ghost small" onclick="setDay(\'' + tdStr + '\')">今日へ戻る</button>';
   if (editable) btns += '<button class="btn ghost small" onclick="onDelayButton()">遅延を反映</button>';
   return btns ? '<div class="day-tools">' + btns + '</div>' : '';
 }
@@ -2307,7 +2310,7 @@ function renderSettings() {
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.27<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索（Yahoo!ローカルサーチ／Google Places、サーバー設定時）・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理画面（VPN専用ページ）／お問い合わせ／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
+    '<div class="trip-meta">TabiLog v2.28<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索（Yahoo!ローカルサーチ／Google Places、サーバー設定時）・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理画面（VPN専用ページ）／お問い合わせ／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
     '<div style="margin-top:10px;font-size:13px"><a href="privacy" style="color:var(--accent-dark)">プライバシーポリシー</a></div></div>';
 }
 async function reloadFromServer() {
