@@ -176,7 +176,7 @@ body.noauth .fab{display:none}
 .tl-body.move .tl-title{font-weight:600;color:#55565E}
 .tl-sub{color:var(--sub);font-size:12.5px;margin-top:2px;line-height:1.55;overflow-wrap:anywhere}
 .tl-memo{color:var(--sub);font-size:12.5px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.tl-tools{display:flex;gap:2px;margin-top:4px}
+.tl-tools{display:flex;gap:6px;margin-top:4px}
 .cost{font-weight:700;color:var(--text)}
 
 /* ----- 費用 ----- */
@@ -190,7 +190,7 @@ body.noauth .fab{display:none}
 label.f{display:block;font-size:12.5px;font-weight:600;color:var(--sub);margin:14px 0 5px;letter-spacing:.02em}
 label.f .req{color:var(--danger);font-weight:700;margin-left:3px}
 label.f .hint{font-weight:400;color:var(--sub)}
-input[type=text],input[type=number],input[type=date],input[type=time],input[type=password],input[type=email],select,textarea{width:100%;border:1px solid #E2E2E9;border-radius:12px;padding:10px 11px;font-size:15px;background:var(--surface);color:var(--text);font-family:inherit}
+input[type=text],input[type=number],input[type=date],input[type=time],input[type=password],input[type=email],select,textarea{width:100%;border:1px solid #E2E2E9;border-radius:12px;padding:10px 11px;font-size:16px;background:var(--surface);color:var(--text);font-family:inherit}
 input:focus,select:focus,textarea:focus{outline:2px solid var(--accent-soft);border-color:var(--accent)}
 textarea{min-height:64px;resize:vertical}
 .row2{display:flex;gap:10px}.row2>*{flex:1;min-width:0}
@@ -204,7 +204,7 @@ textarea{min-height:64px;resize:vertical}
 
 /* ----- モーダル ----- */
 .modal-bg{position:fixed;inset:0;background:rgba(38,40,46,.44);z-index:50;display:flex;align-items:flex-end;justify-content:center}
-.modal{background:var(--surface);width:100%;max-width:640px;max-height:92vh;overflow-y:auto;border-radius:22px 22px 0 0;padding:20px 18px 28px;box-shadow:0 -6px 30px rgba(30,41,59,.18)}
+.modal{background:var(--surface);width:100%;max-width:640px;max-height:92vh;overflow-y:auto;border-radius:22px 22px 0 0;padding:20px 18px calc(28px + env(safe-area-inset-bottom));box-shadow:0 -6px 30px rgba(30,41,59,.18)}
 .modal .m-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
 .modal h3{margin:0;font-size:17px;line-height:1.4}
 .modal .m-close{background:none;border:none;color:var(--sub);cursor:pointer;padding:2px;line-height:0;flex:0 0 auto}
@@ -221,7 +221,7 @@ textarea{min-height:64px;resize:vertical}
 .pack-item.done .nm{color:var(--sub);text-decoration:line-through}
 .pack-item .memo{color:var(--sub);font-size:12px}
 .pack-item select{width:auto;flex:0 0 auto;padding:6px;font-size:13px}
-.icon-btn{background:none;border:none;cursor:pointer;padding:5px;color:var(--sub);line-height:0;border-radius:6px}
+.icon-btn{background:none;border:none;cursor:pointer;padding:8px;color:var(--sub);line-height:0;border-radius:6px}
 .icon-btn svg{width:18px;height:18px}
 .icon-btn:hover{color:var(--text)}
 
@@ -371,7 +371,7 @@ body.noauth .toast{bottom:26px}
 .inq-msg .body{font-size:14.5px;white-space:pre-wrap;overflow-wrap:anywhere}
 
 /* カスタムカレンダー日付ピッカー（v2.26）：範囲ペアの日付用。選べない日は disabled */
-.date-field{width:100%;border:1px solid #E2E2E9;border-radius:12px;padding:10px 11px;font-size:15px;background:var(--surface);color:var(--text);font-family:inherit;display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer;text-align:left}
+.date-field{width:100%;border:1px solid #E2E2E9;border-radius:12px;padding:10px 11px;font-size:16px;background:var(--surface);color:var(--text);font-family:inherit;display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer;text-align:left}
 .date-field svg{color:var(--sub);flex:0 0 auto}
 .date-field .df-none{color:var(--sub)}
 .cal-bg{position:fixed;inset:0;background:rgba(38,40,46,.44);z-index:55;display:flex;align-items:flex-end;justify-content:center}

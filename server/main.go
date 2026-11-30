@@ -1901,6 +1901,15 @@ func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
 			members = append(members, m)
 		}
 	}
+	/* v2.27：メールアドレスは管理権限（オーナー/管理者）がある場合のみ全員分を返す。
+	   それ以外のメンバーには自分の分だけ返す（プライバシー対策） */
+	if role != "owner" && role != "admin" {
+		for i := range members {
+			if members[i].UserID != uid {
+				members[i].Email = ""
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"members": members})
 }
 

@@ -1,5 +1,5 @@
 'use strict';
-/* TabiLog v2.26 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.27 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps連携（サーバー経由） / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
@@ -21,7 +21,14 @@ function genreIcon(it) { const g = GENRES.find(x => x.id === genreOf(it)); retur
 /* ---------- ユーティリティ ---------- */
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
-function yen(n) { return '¥' + Number(n || 0).toLocaleString('ja-JP'); }
+/* v2.27：onclick の JS 文字列リテラル内に埋める値専用のエスケープ。
+   esc() の &#39; は属性値のデコードで ' に戻り JS 文字列を抜けられるため、こちらを使う */
+function jsstr(s) { return String(s == null ? '' : s).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\r?\n/g, '\\n'); }
+function yen(n) { n = Number(n || 0); return (n < 0 ? '-¥' : '¥') + Math.abs(n).toLocaleString('ja-JP'); }
+/* v2.27：金額入力のパース。「1,000」のようなカンマ区切りを許容し、数字以外は null を返す */
+function parseMoney(s) { const v = String(s == null ? '' : s).replace(/[,\s¥円]/g, ''); if (v === '') return ''; return /^\d+$/.test(v) ? v : null; }
+/* v2.27：URL の正規化。スキームなしのドメインらしい入力には https:// を補う */
+function normUrl(s) { s = String(s || '').trim(); if (!s) return ''; if (/^https?:\/\//i.test(s)) return s; if (/^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(s)) return 'https://' + s; return s; }
 function todayStr() { return toStr(new Date()); }
 function toStr(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
 function parseDate(s) { const p = String(s || '').split('-').map(Number); return new Date(p[0] || 1970, (p[1] || 1) - 1, p[2] || 1); }
@@ -137,6 +144,7 @@ let calState = null;   /* v2.26：カスタムカレンダーの状態 { id, ym,
 function openModal(html, onClose) {
   modalSeq++;
   modalOnClose = onClose || null;
+  modalSaved = false;
   document.getElementById('modal-root').innerHTML =
     '<div class="modal-bg" onclick="if(event.target===this)closeModal()"><div class="modal">' + html + '</div></div>';
 }
@@ -144,7 +152,23 @@ function closeModal() {
   if (calState) closeCalendar();   /* v2.26：カレンダーが開いたまま編集モーダルだけ閉じないように */
   if (modalOnClose) { const f = modalOnClose; modalOnClose = null; f(); }
   document.getElementById('modal-root').innerHTML = '';
+  /* v2.27：保存競合が残っていれば、モーダルが閉じたタイミングで解決モーダルを出す */
+  const cid = Object.keys(pendingConflicts)[0];
+  if (cid) setTimeout(() => { const mr = document.getElementById('modal-root'); if (mr && !mr.innerHTML) openConflictModal(cid); }, 60);
 }
+/* v2.27：Esc と Android の戻るボタンでカレンダー/モーダルを閉じられるようにする */
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (calState) { closeCalendar(); return; }
+  const mr = document.getElementById('modal-root');
+  if (mr && mr.innerHTML) closeModal();
+});
+try { history.pushState({ tabilog: 1 }, ''); } catch (e) { /* ignore */ }
+window.addEventListener('popstate', () => {
+  if (calState) { closeCalendar(); try { history.pushState({ tabilog: 1 }, ''); } catch (e) { /* ignore */ } return; }
+  const mr = document.getElementById('modal-root');
+  if (mr && mr.innerHTML) { closeModal(); try { history.pushState({ tabilog: 1 }, ''); } catch (e) { /* ignore */ } }
+});
 function modalHead(title) {
   return '<div class="m-head"><h3>' + esc(title) + '</h3><button class="m-close" onclick="closeModal()" aria-label="閉じる">' + icon('x') + '</button></div>';
 }
@@ -185,7 +209,9 @@ function focusField(id) {
    閉じる・保存したら消す（v2.24：閉じても残る仕様だと「前回の入力が残る」ため）。
    その他のエディタの下書きは従来通り閉じても保持する */
 const drafts = {};
+let modalSaved = false; /* v2.27：保存成功時は true にして、閉じる際の下書き再捕捉（＝保存した内容の復活）を止める */
 function captureDraft(key, ids) {
+  if (modalSaved) return;
   const d = {};
   ids.forEach(id => { const el = document.getElementById(id); if (el) d[id] = el.value; });
   drafts[key] = d;
@@ -350,7 +376,8 @@ function buildTripPayload(t) {
     packing: t.data.packing || [], accommodations: t.data.accommodations || [],
     candidates: t.data.candidates || [], bookings: t.data.bookings || [],
     dayInfo: (t.data.dayInfo && typeof t.data.dayInfo === 'object' && !Array.isArray(t.data.dayInfo)) ? t.data.dayInfo : {},
-    albumUrl: t.data.albumUrl || ''
+    albumUrl: t.data.albumUrl || '',
+    delayUndo: t.data.delayUndo || null
   };
   /* cover は旅行オブジェクト直下のプロパティ。保存時は data 内に含めて既存フローに乗せる */
   if (t.cover && COVER_THEMES.some(x => x.id === t.cover)) data.cover = t.cover;
@@ -372,7 +399,7 @@ function schedulePush(t) {
   clearTimeout(pushTimers[t.id]);
   pushTimers[t.id] = setTimeout(() => pushTrip(t), 2000);
 }
-async function pushTrip(t) {
+async function pushTrip(t, keepalive) {
   if (!getTrip(t.id)) return; /* 削除済みの旅行は保存しない */
   const payload = buildTripPayload(t);
   const key = JSON.stringify(payload);
@@ -380,14 +407,19 @@ async function pushTrip(t) {
   setSaveState('saving');
   try {
     const body = Object.assign({}, payload, { baseUpdatedAt: t.serverUpdatedAt || 0 });
-    const res = await apiFetch('/api/trips/' + encodeURIComponent(t.id), { method: 'PUT', body: JSON.stringify(body) });
+    const res = await apiFetch('/api/trips/' + encodeURIComponent(t.id), { method: 'PUT', body: JSON.stringify(body), keepalive: !!keepalive });
     if (res.status === 409) {
       const b = await res.json().catch(() => ({}));
       if (b.trip) {
-        replaceTrip(normalizeTrip(b.trip));
-        showToast('サーバー側で更新されていたため、最新の内容を読み込みました', true);
-        markSaved();
-        rerender();
+        /* v2.27：黙ってサーバー版に置き換えず、競合として保持してユーザーに選ばせる */
+        if (!pendingConflicts[t.id]) {
+          pendingConflicts[t.id] = { server: normalizeTrip(b.trip) };
+          setSaveState('error', [t.id]);
+          openConflictModal(t.id);
+        }
+      } else {
+        /* v2.27：サーバー版が取れない競合は「保存中…」のままにせず、再試行できる状態にする */
+        setSaveState('error', [t.id]);
       }
       return;
     }
@@ -414,6 +446,48 @@ function retrySave() {
   setSaveState('saving');
   ids.forEach(id => { const t = getTrip(id); if (t && canEditTrip(t)) pushTrip(t); });
 }
+/* v2.27：保存競合（409）の保持と解決。ローカルの編集を黙って捨てない */
+const pendingConflicts = {};
+function openConflictModal(tripId) {
+  const t = getTrip(tripId); if (!t) return;
+  const mr = document.getElementById('modal-root');
+  if (mr && mr.innerHTML) { showToast('他の端末で更新された旅行があります。いまの画面を閉じると確認できます', true); return; }
+  openModal(modalHead('保存の競合') +
+    '<div class="body-text"><p>「' + esc(t.name || '旅行') + '」は、他の端末（または他のメンバー）によってサーバー側で更新されていました。</p><p>あなたの未保存の編集をどうしますか？</p></div>' +
+    '<div class="actions"><button class="btn ghost" onclick="resolveConflict(\'' + jsstr(tripId) + '\',\'server\')">サーバーの内容にする</button><button class="btn" onclick="resolveConflict(\'' + jsstr(tripId) + '\',\'mine\')">自分の編集を保存する</button></div>');
+}
+function resolveConflict(tripId, which) {
+  const c = pendingConflicts[tripId]; if (!c) { closeModal(); return; }
+  delete pendingConflicts[tripId];
+  const t = getTrip(tripId);
+  closeModal();
+  if (which === 'server') {
+    replaceTrip(c.server);
+    if (saveState === 'error') markSaved();
+    rerender();
+    showToast('サーバーの内容を読み込みました');
+  } else if (t) {
+    t.serverUpdatedAt = c.server.serverUpdatedAt;
+    setSaveState('saving');
+    pushTrip(t);
+    showToast('自分の編集を上書き保存します');
+  }
+}
+/* v2.27：未保存の変更を即座に送信する（離脱時・再読み込み前） */
+async function flushSaves(keepalive) {
+  const jobs = [];
+  trips.forEach(t => {
+    if (!canEditTrip(t)) return;
+    if (pendingConflicts[t.id]) return;
+    if (lastPushed[t.id] !== JSON.stringify(buildTripPayload(t))) {
+      clearTimeout(pushTimers[t.id]);
+      jobs.push(pushTrip(t, keepalive));
+    }
+  });
+  await Promise.all(jobs.map(p => p.catch(() => {})));
+}
+window.addEventListener('pagehide', () => { flushSaves(true); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushSaves(true); });
 async function fetchTrips() {
   const res = await apiFetch('/api/trips');
   if (!res.ok) throw new Error('fetch trips failed: ' + res.status);
@@ -424,7 +498,7 @@ async function fetchTrips() {
 }
 function normalizeTrip(st) {
   const d = st.data || {};
-  return {
+  const nt = {
     id: st.id, name: st.name || '', destination: st.destination || '',
     start: st.start || '', end: st.end || '', budget: st.budget || 0, memo: st.memo || '',
     cover: (typeof d.cover === 'string' && d.cover) ? d.cover : (st.cover || ''),
@@ -438,9 +512,19 @@ function normalizeTrip(st) {
       candidates: Array.isArray(d.candidates) ? d.candidates : [],
       bookings: Array.isArray(d.bookings) ? d.bookings : [],
       dayInfo: (d.dayInfo && typeof d.dayInfo === 'object' && !Array.isArray(d.dayInfo)) ? d.dayInfo : {},
-      albumUrl: typeof d.albumUrl === 'string' ? d.albumUrl : ''
+      albumUrl: typeof d.albumUrl === 'string' ? d.albumUrl : '',
+      delayUndo: (d.delayUndo && typeof d.delayUndo === 'object' && Array.isArray(d.delayUndo.changes)) ? d.delayUndo : null
     }
   };
+  /* v2.27：インポート等で混入した不正な id・文字列の数値を正規化する（onclick 埋め込みと innerHTML の安全対策） */
+  ['items', 'expenses', 'packing', 'accommodations', 'candidates', 'bookings'].forEach(k => {
+    nt.data[k].forEach(x => {
+      if (!x || typeof x !== 'object') return;
+      if (typeof x.id !== 'string' || !/^[\w-]+$/.test(x.id)) x.id = uid();
+      ['cost', 'stayMin', 'travelMin', 'amount', 'distanceKm', 'durationMin'].forEach(f => { if (x[f] != null && typeof x[f] !== 'number') x[f] = Number(x[f]) || 0; });
+    });
+  });
+  return nt;
 }
 function replaceTrip(nt) {
   const i = trips.findIndex(t => t.id === nt.id);
@@ -601,7 +685,7 @@ function settlementHtml(t) {
     h += '<div class="trip-meta">割り勘の合計は ' + yen(s.total) + ' です。参加者が2人以上になると精算結果が表示されます（支払った人に名前を入れてください）。</div>';
   } else {
     h += '<div class="kv"><span class="k">割り勘の合計</span><span class="v">' + yen(s.total) + '</span></div>' +
-      '<div class="kv"><span class="k">1人あたり</span><span class="v">約 ' + yen(s.perPerson) + '（' + s.people.length + '人）</span></div>';
+      '<div class="kv"><span class="k">1人あたり</span><span class="v">約 ' + yen(s.perPerson) + '（' + s.people.length + '人）</span></div>' + (s.restricted && s.restricted.length ? '<div class="trip-meta">対象者を絞った費用があるため、「1人あたり」は全員で割った場合の目安です。</div>' : '');
     if (s.transfers.length) {
       h += s.transfers.map(tr => '<div class="kv"><span class="k">' + esc(tr.from) + ' → ' + esc(tr.to) + '</span><span class="v">' + yen(tr.amount) + '</span></div>').join('');
     } else {
@@ -626,7 +710,7 @@ async function ensureMembers(t) {
     if (res.ok) {
       const body = await res.json();
       membersCache[t.id] = body.members || [];
-      if (state.tripId === t.id && state.tab === 'plan' && account) renderPlan();
+      if (state.tripId === t.id && account) renderPlanSoft();
     }
   } catch (e) { /* ignore */ }
   delete membersLoading[t.id];
@@ -639,6 +723,14 @@ document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () =>
 }));
 function setTab(tab) { document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab)); }
 function rerender() { if (account) render(); }
+/* v2.27：非同期完了時の再描画で、入力中の文字を消さないためのガード付き再描画 */
+function renderPlanSoft() {
+  if (state.tab !== 'plan' || !account) return;
+  const a = document.activeElement;
+  const view = document.getElementById('view');
+  if (a && view && view.contains(a) && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.tagName === 'SELECT')) return;
+  renderPlan();
+}
 function renderFab() {
   const root = document.getElementById('fab-root');
   if (!root) return;
@@ -788,7 +880,7 @@ function renderPlan() {
     return;
   }
   const days = tripDays(t);
-  if (days.length && !days.includes(state.day)) state.day = days[0];
+  if (days.length && !days.includes(state.day)) { const td = todayStr(); state.day = (t.start && td >= t.start && td <= (t.end || t.start)) ? td : days[0]; } /* v2.27：初回表示は「今日」を優先 */
   if (!days.length) state.day = t.start || null;
   const editable = canEditTrip(t);
   const isOwnerTrip = tripRoleOf(t) === 'owner';
@@ -859,11 +951,13 @@ function wxLineHtml(t) {
   if (!t.destination) return '<button class="wx-line" onclick="openTripEditor(\'' + t.id + '\')"><span>行き先を設定すると天気が表示されます</span><span class="wx-re">編集へ</span></button>';
   if (!t.start || !t.end) return '<button class="wx-line" onclick="openTripEditor(\'' + t.id + '\')"><span>日程を設定すると天気が表示されます</span><span class="wx-re">編集へ</span></button>';
   const w = WX[t.id];
-  if (!w) return '<button class="wx-line" onclick="fetchWeather(\'' + t.id + '\')"><span>天気：未取得</span><span class="wx-re">タップで取得</span></button>';
-  if (w.error) return '<button class="wx-line" onclick="fetchWeather(\'' + t.id + '\')"><span>天気を取得できませんでした</span><span class="wx-re">タップで再取得</span></button>';
-  const d = w.days.find(x => x.date === state.day) || w.days[0];
-  if (!d) return '<button class="wx-line" onclick="fetchWeather(\'' + t.id + '\')"><span>天気：未取得</span><span class="wx-re">タップで取得</span></button>';
-  return '<div class="wx-line"><span class="wx-main">' + esc(w.placeName || t.destination) + '　' + fmtDate(d.date) + '：' + wxLabel(d.code) + '</span>' +
+  /* v2.27：目的地・日程が変わっていたらキャッシュは使わない */
+  if (!w || w.dest !== t.destination || w.start !== t.start || w.end !== t.end) return '<button class="wx-line" id="wx-line" onclick="fetchWeather(\'' + t.id + '\')"><span>天気：未取得</span><span class="wx-re">タップで取得</span></button>';
+  if (w.error) return '<button class="wx-line" id="wx-line" onclick="fetchWeather(\'' + t.id + '\')"><span>天気を取得できませんでした</span><span class="wx-re">タップで再取得</span></button>';
+  const d = w.days.find(x => x.date === state.day);
+  /* v2.27：選択日の予報がない場合は、別日の天気をその日のものとして出さない */
+  if (!d) return '<div class="wx-line" id="wx-line"><span>' + esc(w.placeName || t.destination) + '　' + fmtDate(state.day) + '：予報はまだ出ていません（約16日先まで）</span><button class="wx-re" onclick="fetchWeather(\'' + t.id + '\')">更新</button></div>';
+  return '<div class="wx-line" id="wx-line"><span class="wx-main">' + esc(w.placeName || t.destination) + '　' + fmtDate(d.date) + '：' + wxLabel(d.code) + '</span>' +
     '<span class="wx-vals"><span>' + (d.tmax != null ? Math.round(d.tmax) + '°' : '--') + ' / ' + (d.tmin != null ? Math.round(d.tmin) + '°' : '--') + '</span>' +
     (d.pop != null ? '<span class="wx-pop">降水 ' + d.pop + '%</span>' : '') +
     '<button class="wx-re" onclick="fetchWeather(\'' + t.id + '\')">更新</button></span></div>';
@@ -945,7 +1039,7 @@ function renderPlanCosts(t, editable) {
   /* v2.21：見出し自体で「予定・移動に紐づかない費用」と分かる文言に変更し、補足も常時表示に */
   h += '<h2 class="sec">その他の費用</h2>';
   h += '<div class="progress-note">予定や移動に紐づかない費用（宿泊費など）はこちらに登録します。</div>';
-  const exps = t.data.expenses.slice().sort((a, b) => String(a.date || '') < String(b.date || '') ? -1 : 1);
+  const exps = t.data.expenses.slice().sort((a, b) => { const x = String(a.date || ''), y = String(b.date || ''); return x < y ? -1 : (x > y ? 1 : 0); });
   let curDate = '__none__';
   exps.forEach(e => {
     if ((e.date || '') !== curDate) {
@@ -1069,7 +1163,7 @@ function openTripEditor(id) {
     '<div class="cover-swatches">' + COVER_THEMES.map(th => '<button type="button" class="swatch cov-' + th.id + '" data-cover="' + th.id + '" onclick="pickCover(this)"><span>' + th.label + '</span></button>').join('') + '</div>' +
     /* v2.21：作成時も予算・メモを入力できるようにした（従来は編集時のみ表示）。
        保存先は編集と同じ budget / memo で、saveTrip が作成・編集共通で読み取る */
-    '<label class="f">予算（円・任意）</label><input type="number" id="f-budget" min="0" inputmode="numeric" value="' + esc(t ? (t.budget || '') : v('budget')) + '" placeholder="例：60000">' +
+    '<label class="f">予算（円・任意）</label><input type="text" id="f-budget" inputmode="numeric" value="' + esc(t ? (t.budget || '') : v('budget')) + '" placeholder="例：60000">' +
     '<label class="f">メモ（任意）</label><textarea id="f-memo" placeholder="旅行のメモ">' + esc(v('memo')) + '</textarea>' +
     '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" id="trip-save" onclick="saveTrip(\'' + (id || '') + '\')">保存</button></div>',
     () => { if (!id) captureDraft(key, ['f-name', 'f-dest', 'f-start', 'f-end', 'f-budget', 'f-memo', 'f-cover']); });
@@ -1086,6 +1180,42 @@ function pickCover(btn) {
   if (cur) cur.value = btn.getAttribute('data-cover') || '';
   markCoverSwatches();
 }
+/* v2.27：日程変更で範囲外になる予定等の件数を数える */
+function countOutOfRange(t, start, end) {
+  const inR = d => { if (!d) return true; if (start && d < start) return false; if (end && d > end) return false; return true; };
+  let n = 0;
+  (t.data.items || []).forEach(i => { if (i.date && !inR(i.date)) n++; });
+  (t.data.expenses || []).forEach(e => { if (e.date && !inR(e.date)) n++; });
+  (t.data.bookings || []).forEach(b => { if (b.date && !inR(b.date)) n++; });
+  return n;
+}
+let pendingTripSave = null;
+function applyTripSave(id, data, shift) {
+  const t = getTrip(id); if (!t) return;
+  if (shift && t.start && data.start) {
+    const delta = diffDays(t.start, data.start);
+    if (delta) {
+      const sh = d => d ? addDays(d, delta) : d;
+      (t.data.items || []).forEach(i => { i.date = sh(i.date); });
+      (t.data.expenses || []).forEach(e => { e.date = sh(e.date); });
+      (t.data.bookings || []).forEach(b => { b.date = sh(b.date); });
+      (t.data.accommodations || []).forEach(a => { a.checkInDate = sh(a.checkInDate); a.checkOutDate = sh(a.checkOutDate); });
+      const di = {};
+      Object.keys(t.data.dayInfo || {}).forEach(d => { di[sh(d) || d] = t.data.dayInfo[d]; });
+      t.data.dayInfo = di;
+    }
+  }
+  Object.assign(t, data); t.updatedAt = Date.now();
+  clearDraft('trip-new');
+  modalSaved = true;
+  closeModal(); save();
+  if (state.tripId === id) renderPlan(); else render();
+}
+function applyTripSaveFromModal(shift) {
+  const p = pendingTripSave; if (!p) { closeModal(); return; }
+  pendingTripSave = null;
+  applyTripSave(p.id, p.data, shift);
+}
 async function saveTrip(id) {
   const name = val('f-name');
   setErr('err-name', ''); setErr('err-dates', ''); setFormErr('err-trip', '');
@@ -1093,16 +1223,25 @@ async function saveTrip(id) {
   let start = val('f-start'), end = val('f-end');
   if ((start && !end) || (!start && end)) { setErr('err-dates', '開始日と終了日は両方入力してください（未設定にする場合は両方空欄）'); return; }
   if (start && end && end < start) { setErr('err-dates', '終了日は開始日以降の日付にしてください'); return; }
-  const budgetRaw = val('f-budget');
-  if (budgetRaw && !/^\d+$/.test(budgetRaw)) { setFormErr('err-trip', '予算は数字で入力してください'); return; }
-  const data = { name, destination: val('f-dest'), start, end, budget: budgetRaw ? parseInt(budgetRaw, 10) : 0, memo: val('f-memo'), cover: val('f-cover') };
+  const budgetPm = parseMoney(val('f-budget'));
+  if (budgetPm === null) { setFormErr('err-trip', '予算は数字で入力してください'); return; }
+  const data = { name, destination: val('f-dest'), start, end, budget: budgetPm ? parseInt(budgetPm, 10) : 0, memo: val('f-memo'), cover: val('f-cover') };
   const btn = document.getElementById('trip-save');
   if (id) {
     const t = getTrip(id); if (!t) return;
-    Object.assign(t, data); t.updatedAt = Date.now();
-    clearDraft('trip-new');
-    closeModal(); save();
-    if (state.tripId === id) renderPlan(); else render();
+    /* v2.27：日程の変更で範囲外になる予定等がある場合は、先に確認する */
+    const datesChanged = (t.start || '') !== (data.start || '') || (t.end || '') !== (data.end || '');
+    if (datesChanged && countOutOfRange(t, data.start, data.end) > 0) {
+      pendingTripSave = { id, data };
+      const canShift = !!(t.start && data.start);
+      openModal(modalHead('日程の変更') +
+        '<div class="body-text"><p>新しい日程の範囲外になる予定・費用・予約が <b>' + countOutOfRange(t, data.start, data.end) + '件</b> あります。</p><p>そのまま保存すると、日程タブや印刷には表示されなくなります（費用の合計には含まれ続けます）。</p></div>' +
+        '<div class="actions"><button class="btn ghost" onclick="pendingTripSave=null;closeModal()">キャンセル</button>' +
+        (canShift ? '<button class="btn ghost" onclick="applyTripSaveFromModal(true)">予定も一緒にずらす</button>' : '') +
+        '<button class="btn" onclick="applyTripSaveFromModal(false)">そのまま保存</button></div>');
+      return;
+    }
+    applyTripSave(id, data, false);
     return;
   }
   if (btn) btn.disabled = true;
@@ -1116,6 +1255,7 @@ async function saveTrip(id) {
     trips.push(nt);
     lastPushed[nt.id] = JSON.stringify(buildTripPayload(nt));
     clearDraft('trip-new');
+    modalSaved = true;
     closeModal();
     openTrip(nt.id);
   } catch (e) {
@@ -1156,7 +1296,7 @@ function openDuplicateModal(id) {
     '<label class="f">日程</label>' +
     '<label class="checkline" style="margin-top:6px"><input type="radio" name="dup-mode" value="same" checked><span>同じ日程で複製する' + (hasDates ? '（' + fmtDate(t.start) + ' 〜 ' + fmtDate(t.end) + '）' : '（日程未設定）') + '</span></label>' +
     '<label class="checkline"><input type="radio" name="dup-mode" value="shift"' + (hasDates ? '' : ' disabled') + '><span>開始日を指定してずらす</span></label>' +
-    '<label class="f">新しい開始日</label><input type="date" id="dup-start" value="' + esc(t.start || '') + '"' + (hasDates ? '' : ' disabled') + '>' +
+    '<label class="f">新しい開始日</label><input type="date" id="dup-start" value="' + esc(t.start || '') + '"' + (hasDates ? '' : ' disabled') + ' onchange="var r=document.querySelector(\'input[name=dup-mode][value=shift]\');if(r)r.checked=true;">' +
     '<div class="progress-note">予定・費用・持ち物・宿泊・カバーをコピーします。共有メンバーはコピーされません。</div>' +
     '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" id="dup-btn" onclick="doDuplicate(\'' + t.id + '\')">複製する</button></div>');
 }
@@ -1178,9 +1318,9 @@ async function doDuplicate(id) {
   }
   const shiftDate = d => (d && shift) ? addDays(d, shift) : d;
   const dupDayInfo = {};
-  Object.keys(t.data.dayInfo || {}).forEach(d => { dupDayInfo[shiftDate(d) || d] = Object.assign({}, t.data.dayInfo[d]); });
+  Object.keys(t.data.dayInfo || {}).forEach(d => { dupDayInfo[shiftDate(d) || d] = Object.assign({}, t.data.dayInfo[d], { memory: '' }); }); /* v2.27：思い出メモは引き継がない */
   const data = {
-    items: t.data.items.map(i => Object.assign({}, i, { id: uid(), tripId: '', date: shiftDate(i.date) })),
+    items: t.data.items.map(i => Object.assign({}, i, { id: uid(), tripId: '', date: shiftDate(i.date), done: false, skipped: false })), /* v2.27：完了状態は引き継がない */
     expenses: t.data.expenses.map(e => Object.assign({}, e, { id: uid(), tripId: '', date: shiftDate(e.date) })),
     packing: t.data.packing.map(p => Object.assign({}, p, { id: uid(), tripId: '', checked: false })),
     accommodations: t.data.accommodations.map(a => Object.assign({}, a, { id: uid(), tripId: '', checkInDate: shiftDate(a.checkInDate), checkOutDate: shiftDate(a.checkOutDate) })),
@@ -1287,7 +1427,7 @@ function openItemEditor(id, kind) {
       '<button type="button" class="subtab' + (k === 'stay' ? ' active' : '') + '" onclick="switchItemKind(\'stay\')">予定</button>' +
       '<button type="button" class="subtab' + (k === 'move' ? ' active' : '') + '" onclick="switchItemKind(\'move\')">移動</button></div>') +
     '<div class="form-err" id="err-item"></div>' + fields +
-    '<div class="row2"><div><label class="f">費用（円）</label><input type="number" id="f-cost" min="0" inputmode="numeric" value="' + dv('f-cost', it ? (it.cost || 0) : 0) + '"></div>' +
+    '<div class="row2"><div><label class="f">費用（円）</label><input type="text" id="f-cost" inputmode="numeric" value="' + dv('f-cost', it ? (it.cost || 0) : 0) + '"></div>' +
     '<div><label class="f">費目</label><select id="f-cat">' + catOpts + '</select></div></div>' +
     '<label class="f">支払った人（任意）</label><input type="text" id="f-payer" list="payer-list" value="' + esc(dv('f-payer', it ? (it.payer || '') : '')) + '" placeholder="例：' + esc(account ? account.nickname : '名前') + '">' +
     '<datalist id="payer-list">' + payerCandidates(t).map(n => '<option value="' + esc(n) + '">').join('') + '</datalist>' +
@@ -1346,8 +1486,9 @@ function saveItem(id, kind) {
   const title = val('f-title');
   setErr('err-title', ''); setFormErr('err-item', '');
   if (kind === 'stay' && !title) { setErr('err-title', '場所・やることを入力してください'); return; }
-  const costRaw = val('f-cost');
-  if (costRaw && !/^\d+$/.test(costRaw)) { setFormErr('err-item', '費用は数字で入力してください'); return; }
+  const costPm = parseMoney(val('f-cost'));
+  if (costPm === null) { setFormErr('err-item', '費用は数字で入力してください'); return; }
+  const costRaw = costPm;
   const durRaw = val('f-dur');
   if (durRaw && !/^\d+$/.test(durRaw)) { setFormErr('err-item', '時間は数字（分）で入力してください'); return; }
   const splitEl = document.getElementById('f-split');
@@ -1421,14 +1562,14 @@ function openExpenseEditor(id) {
   const t = getTrip(state.tripId);
   if (!guardEdit(t)) return;
   const e = id ? t.data.expenses.find(x => x.id === id) : null;
-  const dkey = 'expense-new';
+  const dkey = 'expense-new-' + state.tripId; /* v2.27：下書きは旅行ごとに分ける */
   const dv = (fid, fallback) => e ? fallback : draftVal(dkey, fid, fallback);
   const catOpts = CATEGORIES.map(c => '<option value="' + c + '"' + (dv('f-cat', e ? e.category : '宿泊費') === c ? ' selected' : '') + '>' + c + '</option>').join('');
   openModal(modalHead(e ? '費用を編集' : '費用を追加') +
     '<label class="f">内容<span class="req">*</span></label><input type="text" id="f-title" value="' + esc(dv('f-title', e ? e.title : '')) + '" placeholder="例：ホテル代">' +
     '<div class="ferr" id="err-title"></div>' +
     '<label class="f">日付（任意）</label><input type="date" id="f-date" value="' + esc(dv('f-date', e ? (e.date || '') : (state.day || t.start || ''))) + '">' +
-    '<div class="row2"><div><label class="f">金額（円）</label><input type="number" id="f-amount" min="0" inputmode="numeric" value="' + esc(dv('f-amount', e ? e.amount : '0')) + '"></div>' +
+    '<div class="row2"><div><label class="f">金額（円）</label><input type="text" id="f-amount" inputmode="numeric" value="' + esc(dv('f-amount', e ? e.amount : '0')) + '"></div>' +
     '<div><label class="f">費目</label><select id="f-cat">' + catOpts + '</select></div></div>' +
     '<div class="ferr" id="err-amount"></div>' +
     '<label class="f">支払った人（任意）</label><input type="text" id="f-payer" list="payer-list" value="' + esc(dv('f-payer', e ? (e.payer || '') : '')) + '" placeholder="例：' + esc(account ? account.nickname : '名前') + '">' +
@@ -1446,8 +1587,9 @@ function saveExpense(id) {
   const title = val('f-title');
   setErr('err-title', ''); setErr('err-amount', '');
   if (!title) { setErr('err-title', '内容を入力してください'); return; }
-  const amtRaw = val('f-amount');
-  if (amtRaw && !/^\d+$/.test(amtRaw)) { setErr('err-amount', '金額は数字で入力してください'); return; }
+  const amtPm = parseMoney(val('f-amount'));
+  if (amtPm === null) { setErr('err-amount', '金額は数字で入力してください'); return; }
+  const amtRaw = amtPm;
   const splitEl = document.getElementById('f-split');
   /* v2.24：日付は任意。空欄で保存したら空のままにする（以前は編集時に旧日付へ、
      新規時に表示中の日へ自動で戻してしまい、空白にできなかった）。
@@ -1463,7 +1605,8 @@ function saveExpense(id) {
     t.data.expenses.push(ne);
   }
   t.updatedAt = Date.now();
-  clearDraft('expense-new');
+  clearDraft('expense-new-' + t.id);
+  modalSaved = true;
   save(); closeModal(); renderPlan();
 }
 function askDeleteExpense(id) {
@@ -1715,7 +1858,7 @@ function doCandidateToItem(cid) {
   t.data.items.push(ni);
   t.data.candidates = t.data.candidates.filter(x => x.id !== cid);
   t.updatedAt = Date.now();
-  save(); closeModal();
+  save(); closeModal(); renderPlan();
   showToast(fmtDate(day) + ' の予定に追加しました');
 }
 function addPlaceToCandidates(i) {
@@ -1724,13 +1867,15 @@ function addPlaceToCandidates(i) {
   if (!t) { showToast('先に旅行を選んでください'); return; }
   if (!guardEdit(t)) return;
   if (!Array.isArray(t.data.candidates)) t.data.candidates = [];
+  /* v2.27：同じ場所の重複登録を防ぎ、追加が画面に反映されるようにする */
+  if (t.data.candidates.some(x => (x.title || '') === (r.name || ''))) { showToast('すでに候補リストに入っています'); return; }
   const c = { id: uid(), tripId: t.id, title: r.name || '', genre: '観光', memo: r.formatted_address || '' };
   const loc = r.geometry && r.geometry.location;
   if (loc && typeof loc.lat === 'number' && typeof loc.lng === 'number') { c.lat = loc.lat; c.lng = loc.lng; }
   stampEntry(c, true);
   t.data.candidates.push(c);
   t.updatedAt = Date.now();
-  save();
+  save(); renderPlan();
   showToast('「' + (r.name || '') + '」を候補リストに入れました');
 }
 
@@ -1772,7 +1917,7 @@ async function fetchAiRecommend() {
     showToast('サーバーに接続できませんでした', true);
   } finally {
     aiLoading = false;
-    if (state.tab === 'plan') renderPlan();
+    if (state.tab === 'plan') renderPlanSoft();
   }
 }
 function addAiSpotToCandidates(i) {
@@ -1814,7 +1959,7 @@ function openBookingEditor(id) {
   const t = getTrip(state.tripId);
   if (!guardEdit(t)) return;
   const b = id ? (t.data.bookings || []).find(x => x.id === id) : null;
-  const dkey = 'booking-new';
+  const dkey = 'booking-new-' + state.tripId; /* v2.27：下書きは旅行ごとに分ける */
   const dv = (fid, fallback) => b ? fallback : draftVal(dkey, fid, fallback);
   const kindOpts = BOOKING_KINDS.map(k => '<option value="' + k + '"' + (dv('bk-kind', b ? (b.kind || 'その他') : '交通') === k ? ' selected' : '') + '>' + k + '</option>').join('');
   openModal(modalHead(b ? '予約控えを編集' : '予約控えを追加') +
@@ -1823,7 +1968,7 @@ function openBookingEditor(id) {
     '<div class="ferr" id="err-bktitle"></div>' +
     '<label class="f">日付（任意）</label><input type="date" id="bk-date" value="' + esc(dv('bk-date', b ? (b.date || '') : (state.day || t.start || ''))) + '">' +
     '<label class="f">予約番号（任意）</label><input type="text" id="bk-code" value="' + esc(dv('bk-code', b ? (b.code || '') : '')) + '" placeholder="例：ABC12345">' +
-    '<label class="f">確認ページのURL（任意）</label><input type="text" id="bk-url" value="' + esc(dv('bk-url', b ? (b.url || '') : '')) + '" placeholder="https://">' +
+    '<label class="f">確認ページのURL（任意）</label><input type="text" id="bk-url" value="' + esc(dv('bk-url', b ? (b.url || '') : '')) + '" placeholder="https://">' + '<div class="field-note">ドメインだけでも自動で https:// を補います。</div>' +
     '<label class="f">メモ（任意）</label><textarea id="bk-memo" placeholder="座席・部屋タイプなど">' + esc(dv('bk-memo', b ? (b.memo || '') : '')) + '</textarea>' +
     '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" onclick="saveBooking(\'' + (id || '') + '\')">保存</button></div>',
     () => { if (!b) captureDraft(dkey, ['bk-kind', 'bk-title', 'bk-date', 'bk-code', 'bk-url', 'bk-memo']); });
@@ -1834,7 +1979,7 @@ function saveBooking(id) {
   setErr('err-bktitle', '');
   if (!title) { setErr('err-bktitle', 'タイトルを入力してください'); return; }
   if (!Array.isArray(t.data.bookings)) t.data.bookings = [];
-  const data = { kind: val('bk-kind') || 'その他', title, date: val('bk-date'), code: val('bk-code'), url: val('bk-url'), memo: val('bk-memo') };
+  const data = { kind: val('bk-kind') || 'その他', title, date: val('bk-date'), code: val('bk-code'), url: normUrl(val('bk-url')), memo: val('bk-memo') };
   if (id) {
     const target = t.data.bookings.find(x => x.id === id);
     Object.assign(target, data);
@@ -1845,7 +1990,8 @@ function saveBooking(id) {
     t.data.bookings.push(nb);
   }
   t.updatedAt = Date.now();
-  clearDraft('booking-new');
+  clearDraft('booking-new-' + t.id);
+  modalSaved = true;
   save(); closeModal(); renderPlan();
 }
 function askDeleteBooking(id) {
@@ -1906,7 +2052,7 @@ function saveAlbum() {
   const t = getTrip(state.tripId); if (!t) return;
   if (!guardEdit(t)) return;
   if (!t.data.dayInfo) t.data.dayInfo = {};
-  t.data.albumUrl = val('album-url');
+  t.data.albumUrl = normUrl(val('album-url'));
   tripDays(t).forEach(d => {
     const el = document.getElementById('mem-' + d);
     if (!el) return;
@@ -1941,7 +2087,7 @@ function openAccomEditor(id) {
   const t = getTrip(state.tripId);
   if (!guardEdit(t)) return;
   const a = id ? t.data.accommodations.find(x => x.id === id) : null;
-  const dkey = 'accom-new';
+  const dkey = 'accom-new-' + state.tripId; /* v2.27：下書きは旅行ごとに分ける */
   const dv = (fid, fallback) => a ? fallback : draftVal(dkey, fid, fallback);
   openModal(modalHead(a ? '宿泊施設を編集' : '宿泊施設を追加') +
     '<label class="f">施設名<span class="req">*</span></label><input type="text" id="a-name" value="' + esc(dv('a-name', a ? a.name : '')) + '" placeholder="例：〇〇ホテル">' +
@@ -1970,7 +2116,8 @@ function saveAccom(id) {
   if (id) Object.assign(t.data.accommodations.find(x => x.id === id), data);
   else t.data.accommodations.push(Object.assign({ id: uid(), tripId: t.id }, data));
   t.updatedAt = Date.now();
-  clearDraft('accom-new');
+  clearDraft('accom-new-' + t.id);
+  modalSaved = true;
   save(); closeModal(); renderPlan();
 }
 function askDeleteAccom(id) {
@@ -2160,11 +2307,12 @@ function renderSettings() {
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.26<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索（Yahoo!ローカルサーチ／Google Places、サーバー設定時）・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理画面（VPN専用ページ）／お問い合わせ／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
+    '<div class="trip-meta">TabiLog v2.27<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索（Yahoo!ローカルサーチ／Google Places、サーバー設定時）・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理画面（VPN専用ページ）／お問い合わせ／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
     '<div style="margin-top:10px;font-size:13px"><a href="privacy" style="color:var(--accent-dark)">プライバシーポリシー</a></div></div>';
 }
 async function reloadFromServer() {
   try {
+    await flushSaves();
     await fetchTrips();
     render();
     showToast('最新の内容を読み込みました');
@@ -2191,8 +2339,8 @@ function fmtTs(ts) {
   return d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate() + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
 }
 function inquiryStatusTag(st) {
-  if (st === 'open') return '<span class="tag stop">未対応</span>';
-  if (st === 'answered') return '<span class="tag">返信あり</span>';
+  if (st === 'open') return '<span class="tag stop">回答待ち</span>';
+  if (st === 'answered') return '<span class="tag">回答済み</span>';
   return '<span class="tag">終了</span>';
 }
 function renderInquiries() {
@@ -2251,10 +2399,14 @@ async function loadInquiryThread(id) {
     let h = '<div class="card">' + inquiryMsgHtml('自分', q.createdAt, q.body);
     replies.forEach(rp => { h += inquiryMsgHtml(rp.isAdmin ? '管理者' : '自分', rp.createdAt, rp.body); });
     h += '</div>';
-    h += '<div class="card"><h2 class="sec" style="margin-top:0">返信する ' + inquiryStatusTag(q.status) + '</h2>' +
-      '<textarea id="inq-reply-body" placeholder="追加で伝えたいこと"></textarea>' +
-      '<div class="form-err" id="err-inq-reply"></div>' +
-      '<button class="btn block" onclick="sendInquiryReply(\'' + q.id + '\')">返信を送信</button></div>';
+    if (q.status === 'closed') {
+      h += '<div class="card"><div class="trip-meta">この問い合わせは終了しています。新しい内容がある場合は、新しいお問い合わせから送ってください。</div></div>';
+    } else {
+      h += '<div class="card"><h2 class="sec" style="margin-top:0">返信する ' + inquiryStatusTag(q.status) + '</h2>' +
+        '<textarea id="inq-reply-body" placeholder="追加で伝えたいこと"></textarea>' +
+        '<div class="form-err" id="err-inq-reply"></div>' +
+        '<button class="btn block" onclick="sendInquiryReply(\'' + q.id + '\')">返信を送信</button></div>';
+    }
     el.innerHTML = h;
   } catch (e) {
     const el = document.getElementById('inq-thread');
@@ -2305,18 +2457,20 @@ function exportData() {
   };
   const blob = new Blob([JSON.stringify(out, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob); a.download = 'tabilog-data.json'; a.click();
+  a.href = URL.createObjectURL(blob); a.download = 'tabilog-data.json'; document.body.appendChild(a); a.click(); a.remove(); /* v2.27：DOM に追加してからクリック（iOS のホーム画面アプリ対策） */
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 function parseImportTrips(d) {
   /* v2形式（trips[].data）と v1形式（フラット）の両方を受ける */
   if (!d || !Array.isArray(d.trips)) return null;
+  /* v2.27：旧ID・旧 tripId は持ち込まない（取り込み先で新しい ID を振る） */
+  const stripIds = arr => (arr || []).map(x => { const c = Object.assign({}, x); delete c.id; c.tripId = ''; return c; });
   if (d.trips.length && d.trips[0] && d.trips[0].data) {
     return d.trips.map(t => {
       const data = {
-        items: (t.data.items || []), expenses: (t.data.expenses || []),
-        packing: (t.data.packing || []), accommodations: (t.data.accommodations || []),
-        candidates: (t.data.candidates || []), bookings: (t.data.bookings || []),
+        items: stripIds(t.data.items), expenses: stripIds(t.data.expenses),
+        packing: stripIds(t.data.packing), accommodations: stripIds(t.data.accommodations),
+        candidates: stripIds(t.data.candidates), bookings: stripIds(t.data.bookings),
         dayInfo: (t.data.dayInfo && typeof t.data.dayInfo === 'object' && !Array.isArray(t.data.dayInfo)) ? t.data.dayInfo : {},
         albumUrl: t.data.albumUrl || ''
       };
@@ -2333,8 +2487,8 @@ function parseImportTrips(d) {
     name: t.name || '', destination: t.destination || '', start: t.start || '', end: t.end || '',
     budget: t.budget || 0, memo: t.memo || '',
     data: {
-      items: items.filter(i => i.tripId === t.id), expenses: expenses.filter(e => e.tripId === t.id),
-      packing: packing.filter(p => p.tripId === t.id), accommodations: accoms.filter(a => a.tripId === t.id)
+      items: stripIds(items.filter(i => i.tripId === t.id)), expenses: stripIds(expenses.filter(e => e.tripId === t.id)),
+      packing: stripIds(packing.filter(p => p.tripId === t.id)), accommodations: stripIds(accoms.filter(a => a.tripId === t.id))
     }
   }));
 }
@@ -2347,28 +2501,39 @@ function importData(input) {
     try { payloads = parseImportTrips(JSON.parse(r.result)); } catch (e) { payloads = null; }
     if (!payloads) { if (note) note.textContent = '読み込めませんでした。TabiLog のエクスポートファイルを指定してください。'; return; }
     if (!payloads.length) { if (note) note.textContent = '取り込む旅行がありませんでした。'; return; }
-    if (note) note.textContent = '取り込み中…（' + payloads.length + '件）';
-    let ok = 0, ng = 0, firstErr = '';
-    for (const p of payloads) {
-      try {
-        const res = await apiFetch('/api/trips', { method: 'POST', body: JSON.stringify(p) });
-        if (res.ok) ok++;
-        else {
-          ng++;
-          if (!firstErr) {
-            const body = await res.json().catch(() => ({}));
-            firstErr = body.error || ('サーバーエラー（HTTP ' + res.status + '）');
-          }
-        }
-      } catch (e) { ng++; if (!firstErr) firstErr = 'サーバーに接続できませんでした'; }
-    }
-    try { await fetchTrips(); } catch (e) { /* ignore */ }
-    if (note) note.textContent = '取り込みが完了しました（成功 ' + ok + '件' + (ng ? '／失敗 ' + ng + '件' : '') + '）。' +
-      (ng ? '失敗した理由（最初の1件）：' + firstErr + (ok ? ' 成功分はホームで確認してください。' : '') : 'ホームで確認してください。');
-    showToast('インポートしました（' + ok + '件）');
+    confirmModal({
+      title: 'データをインポート',
+      body: payloads.length + '件の旅行を取り込みます。同じ旅行が重複して登録される場合があります。',
+      okLabel: '取り込む',
+      onOk: () => { runImportTrips(payloads, note); }
+    });
   };
   r.readAsText(f);
   input.value = '';
+}
+async function runImportTrips(payloads, note) {
+  if (note) note.textContent = '取り込み中…（' + payloads.length + '件）';
+  let ok = 0, ng = 0, firstErr = '';
+  for (const p of payloads) {
+    try {
+      const res = await apiFetch('/api/trips', { method: 'POST', body: JSON.stringify(p) });
+      if (res.ok) ok++;
+      else {
+        ng++;
+        if (!firstErr) {
+          const body = await res.json().catch(() => ({}));
+          firstErr = body.error || ('サーバーエラー（HTTP ' + res.status + '）');
+        }
+      }
+    } catch (e) { ng++; if (!firstErr) firstErr = 'サーバーに接続できませんでした'; }
+  }
+  try { await fetchTrips(); } catch (e) { /* ignore */ }
+  if (note) note.textContent = '取り込みが完了しました（成功 ' + ok + '件' + (ng ? '／失敗 ' + ng + '件' : '') + '）。' +
+    (ng ? '失敗した理由（最初の1件）：' + firstErr + (ok ? ' 成功分はホームで確認してください。' : '') : 'ホームで確認してください。');
+  /* v2.27：全件失敗のときは成功トーストを出さない */
+  if (ok === 0 && ng > 0) showToast('インポートできませんでした：' + firstErr, true);
+  else if (ng > 0) showToast(ok + '件を取り込み、' + ng + '件は失敗しました', true);
+  else showToast('インポートしました（' + ok + '件）');
 }
 
 /* ---------- 共有 ---------- */
@@ -2388,11 +2553,11 @@ function shareBoxInner(t) {
   let h = members.map(m => {
     const isOwnerRow = m.role === 'owner';
     const isMe = account && m.userId === account.id;
-    let row = '<div class="member-row"><div class="who"><div class="nm">' + esc(m.nickname) + (isMe ? '（あなた）' : '') + '</div><div class="em">' + esc(m.email) + '</div></div><span class="tag">' + roleLabel(m.role) + '</span>';
+    let row = '<div class="member-row"><div class="who"><div class="nm">' + esc(m.nickname) + (isMe ? '（あなた）' : '') + '</div>' + (m.email ? '<div class="em">' + esc(m.email) + '</div>' : '') + '</div><span class="tag">' + roleLabel(m.role) + '</span>'; /* v2.27：メールはサーバーが権限で絞る。無い場合は行ごと出さない */
     if (manage && !isOwnerRow) {
-      row += '<select aria-label="役割" onchange="changeMemberRole(\'' + t.id + '\',\'' + m.userId + '\',this.value)">' +
+      row += '<select aria-label="役割" onchange="changeMemberRole(\'' + jsstr(t.id) + '\',\'' + jsstr(m.userId) + '\',this.value)">' +
         ['admin', 'editor', 'viewer'].map(r => '<option value="' + r + '"' + (m.role === r ? ' selected' : '') + '>' + roleLabel(r) + '</option>').join('') + '</select>' +
-        '<button class="icon-btn" aria-label="メンバーを外す" onclick="askRemoveMember(\'' + t.id + '\',\'' + m.userId + '\',\'' + esc(m.nickname) + '\')">' + icon('x', 18) + '</button>';
+        '<button class="icon-btn" aria-label="メンバーを外す" onclick="askRemoveMember(\'' + jsstr(t.id) + '\',\'' + jsstr(m.userId) + '\',\'' + jsstr(m.nickname) + '\')">' + icon('x', 18) + '</button>';
     }
     return row + '</div>';
   }).join('');
@@ -2633,10 +2798,16 @@ function askRevokeInviteLink(localId, token) {
 /* 起動時の #join=<token> を保持し、ログイン後に参加確認を出す */
 let pendingJoinToken = '';
 let joinProcessing = false;
+function clearJoinToken() { pendingJoinToken = ''; try { sessionStorage.removeItem('tabilog_join'); } catch (e) { /* ignore */ } }
 function captureJoinTokenFromHash() {
   const m = /#join=([^&]+)/.exec(location.hash || '');
-  if (!m) return;
+  if (!m) {
+    /* v2.27：Googleログインのリダイレクトや再読み込みで消えた招待を、保存分から復元する */
+    try { pendingJoinToken = sessionStorage.getItem('tabilog_join') || ''; } catch (e) { pendingJoinToken = ''; }
+    return;
+  }
   pendingJoinToken = decodeURIComponent(m[1]);
+  try { sessionStorage.setItem('tabilog_join', pendingJoinToken); } catch (e) { /* ignore */ }
   try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { location.hash = ''; }
 }
 async function processPendingJoin() {
@@ -2647,7 +2818,7 @@ async function processPendingJoin() {
     const res = await apiFetch('/api/invite-links/' + encodeURIComponent(token));
     const body = await res.json().catch(() => ({}));
     if (!res.ok || !body.trip) {
-      pendingJoinToken = '';
+      clearJoinToken();
       showToast(body.error || '招待リンクが無効です', true);
       return;
     }
@@ -2658,8 +2829,8 @@ async function processPendingJoin() {
       (info.start ? fmtDate(info.start) + ' 〜 ' + fmtDate(info.end) + '<br>' : '') +
       '役割：' + roleLabel(body.role) + '</div>' +
       (body.alreadyMember
-        ? '<div class="progress-note">あなたは既にこの旅行のメンバーです。</div><div class="actions"><button class="btn ghost" onclick="closeModal()">閉じる</button><button class="btn" onclick="acceptJoin(\'' + token + '\',\'' + info.id + '\')">旅行を開く</button></div>'
-        : '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" id="join-btn" onclick="acceptJoin(\'' + token + '\',\'' + info.id + '\')">参加する</button></div>'));
+        ? '<div class="progress-note">あなたは既にこの旅行のメンバーです。</div><div class="actions"><button class="btn ghost" onclick="closeModal()">閉じる</button><button class="btn" onclick="acceptJoin(\'' + jsstr(token) + '\',\'' + jsstr(info.id) + '\')">旅行を開く</button></div>'
+        : '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" id="join-btn" onclick="acceptJoin(\'' + jsstr(token) + '\',\'' + jsstr(info.id) + '\')">参加する</button></div>'));
   } catch (e) {
     /* 接続できない場合はトークンを保持し、次回ログイン時に再試行する */
   }
@@ -2672,7 +2843,7 @@ async function acceptJoin(token, tripId) {
     const res = await apiFetch('/api/invite-links/' + encodeURIComponent(token) + '/accept', { method: 'POST', body: JSON.stringify({}) });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) { showToast(body.error || '参加できませんでした', true); if (btn) btn.disabled = false; return; }
-    pendingJoinToken = '';
+    clearJoinToken();
     await fetchTrips().catch(() => {});
     closeModal();
     openTrip(body.tripId || tripId);
@@ -2704,25 +2875,30 @@ function wxLabel(code) {
 }
 async function fetchWeather(tripId) {
   const t = getTrip(tripId); if (!t || !t.destination) return;
-  const box = document.getElementById('wx-box');
-  if (box) box.innerHTML = '<div class="trip-meta">取得中…</div>';
+  const line = document.getElementById('wx-line');
+  if (line) line.innerHTML = '<span>天気を取得中…</span>';
   try {
     const g = await (await fetch('https://geocoding-api.open-meteo.com/v1/search?name=' + encodeURIComponent(t.destination) + '&count=1&language=ja&format=json')).json();
     if (!g.results || !g.results.length) throw new Error('目的地が見つかりませんでした');
     const p = g.results[0];
+    /* v2.27：予報は約16日先まで。範囲を超える分は切り取って取得する */
+    const maxDate = addDays(todayStr(), 15);
+    if (t.start > maxDate) throw new Error('予報の提供範囲外です（出発が近づいたら表示されます）');
+    const endClamped = t.end > maxDate ? maxDate : t.end;
     const url = 'https://api.open-meteo.com/v1/forecast?latitude=' + p.latitude + '&longitude=' + p.longitude +
-      '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=Asia%2FTokyo&start_date=' + t.start + '&end_date=' + t.end;
+      '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=Asia%2FTokyo&start_date=' + t.start + '&end_date=' + endClamped;
     const f = await (await fetch(url)).json();
     if (!f.daily || !f.daily.time) throw new Error('予報の提供範囲外です（出発が近づいたら表示されます）');
     WX[tripId] = {
       placeName: (p.name || '') + (p.admin1 ? '（' + p.admin1 + '）' : ''), fetchedOn: todayStr(),
+      dest: t.destination, start: t.start, end: t.end,
       days: f.daily.time.map((d, i) => ({ date: d, code: f.daily.weather_code[i], tmax: f.daily.temperature_2m_max[i], tmin: f.daily.temperature_2m_min[i], pop: f.daily.precipitation_probability_max ? f.daily.precipitation_probability_max[i] : null }))
     };
   } catch (e) {
-    WX[tripId] = { error: '天気を取得できませんでした：' + (e && e.message ? e.message : '通信エラー') };
+    WX[tripId] = { error: '天気を取得できませんでした：' + (e && e.message ? e.message : '通信エラー'), dest: t.destination, start: t.start, end: t.end };
   }
   try { localStorage.setItem('tabilog_wx', JSON.stringify(WX)); } catch (e) { /* ignore */ }
-  if (state.tripId === tripId && state.tab === 'plan') renderPlan();
+  if (state.tripId === tripId) renderPlanSoft();
 }
 
 /* ---------- 計画表（印刷用） ---------- */
@@ -3257,17 +3433,31 @@ function notifyCardHtml() {
   return '<div class="card"><h2 class="sec" style="margin-top:0">通知</h2>' +
     /* v2.21：プッシュ通知ではないことを明確にする */
     '<div class="trip-meta">これはプッシュ通知ではなく、アプリを開いている間だけ動作する通知です。今日の予定・移動と宿泊のチェックインが近づいたら通知します。アプリを閉じていると通知されません。</div>' +
-    '<label class="checkline"><input type="checkbox" id="n-on"' + (s.on ? ' checked' : '') + ' onchange="onNotifyToggle()"><span>通知を受け取る</span></label>' +
+    '<label class="checkline"><input type="checkbox" id="n-on"' + (s.on ? ' checked' : '') + (supported ? '' : ' disabled') + ' onchange="onNotifyToggle()"><span>通知を受け取る</span></label>' +
     '<label class="f">何分前に通知するか</label><select id="n-lead" onchange="onNotifyLead()">' + leadOpts + '</select>' +
     '<div class="trip-meta" style="margin-top:10px">ブラウザの通知許可：' + permLabel + '</div>' +
     (supported && perm !== 'granted' ? '<button class="btn ghost block" onclick="requestNotifyPermission()">通知を許可する</button>' : '') +
     '</div>';
 }
-function onNotifyToggle() { const el = document.getElementById('n-on'); const s = notifySettings(); s.on = !!(el && el.checked); storeNotifySettings(s); checkNotifications(); }
-function onNotifyLead() { const s = notifySettings(); s.leadMin = parseInt(val('n-lead'), 10) || 30; storeNotifySettings(s); }
-function requestNotifyPermission() {
-  if (!('Notification' in window)) { showToast('このブラウザは通知に対応していません'); return; }
-  Notification.requestPermission().then(() => renderSettings()).catch(() => renderSettings());
+function onNotifyToggle() {
+  const el = document.getElementById('n-on');
+  const s = notifySettings();
+  const on = !!(el && el.checked);
+  /* v2.27：ON にした時点で通知許可も確認する（許可がないと何も起きなかった） */
+  if (on && !('Notification' in window)) { showToast('このブラウザは通知に対応していません', true); if (el) el.checked = false; s.on = false; storeNotifySettings(s); return; }
+  if (on && Notification.permission === 'denied') { showToast('通知が拒否されています。ブラウザの設定から許可してください', true); if (el) el.checked = false; s.on = false; storeNotifySettings(s); return; }
+  if (on && Notification.permission === 'default') {
+    Notification.requestPermission().then(p => {
+      const s2 = notifySettings();
+      s2.on = (p === 'granted');
+      storeNotifySettings(s2);
+      renderSettings();
+      if (p === 'granted') { showToast('通知をオンにしました'); checkNotifications(); }
+      else showToast('通知が許可されませんでした', true);
+    }).catch(() => renderSettings());
+    return;
+  }
+  s.on = on; storeNotifySettings(s); checkNotifications();
 }
 function notifiedKeys() { try { return JSON.parse(localStorage.getItem(NOTIFIED_LS) || '[]'); } catch (e) { return []; } }
 function storeNotifiedKeys(keys) {
@@ -3326,6 +3516,7 @@ function openDelayModal() {
   delayProposal = null;
   openModal(modalHead('遅延を反映（' + fmtDate(state.day) + '）') +
     '<div class="progress-note">現在時刻以降の予定を、遅れ分だけ後ろ倒しする提案を作成します。開始時刻が固定された予定は動かしません。内容を確認してから適用します。</div>' +
+    (t.data.delayUndo ? '<div class="progress-note">前回の遅延反映が適用中です。 <button class="btn ghost small" onclick="undoDelay()">前回の反映を取り消す</button></div>' : '') +
     '<label class="f">遅れ（分）</label><input type="number" id="dl-min" min="1" inputmode="numeric" value="15">' +
     '<div class="ferr" id="err-delay"></div>' +
     '<div id="dl-result"></div>' +
@@ -3433,6 +3624,11 @@ function applyDelayProposal() {
   if (!guardEdit(t)) return;
   const shortenEl = document.getElementById('dl-shorten');
   const useShorten = !!(shortenEl && shortenEl.checked);
+  /* v2.27：適用前の状態を保存し、後から取り消せるようにする */
+  const changes = [];
+  const snap = (it) => { if (it && !changes.some(c => c.id === it.id)) changes.push({ id: it.id, startMin: it.startMin != null ? it.startMin : null, stayMin: it.stayMin != null ? it.stayMin : null }); };
+  if (delayProposal.anchorItemId) snap(t.data.items.find(i => i.id === delayProposal.anchorItemId));
+  if (useShorten) delayProposal.shortenings.forEach(s => snap(t.data.items.find(i => i.id === s.id)));
   if (delayProposal.anchorItemId && delayProposal.anchorStart != null) {
     const it = t.data.items.find(i => i.id === delayProposal.anchorItemId);
     if (it) it.startMin = delayProposal.anchorStart;
@@ -3443,10 +3639,24 @@ function applyDelayProposal() {
       if (it) it.stayMin = s.to;
     });
   }
+  if (changes.length) t.data.delayUndo = { at: Date.now(), changes };
   t.updatedAt = Date.now();
   delayProposal = null;
   save(); closeModal(); renderPlan();
   showToast('遅延を反映しました');
+}
+function undoDelay() {
+  const t = getTrip(state.tripId); if (!t) return;
+  if (!guardEdit(t)) return;
+  const u = t.data.delayUndo; if (!u) return;
+  u.changes.forEach(c => {
+    const it = t.data.items.find(i => i.id === c.id);
+    if (it) { it.startMin = c.startMin; it.stayMin = c.stayMin; }
+  });
+  t.data.delayUndo = null;
+  t.updatedAt = Date.now();
+  save(); closeModal(); renderPlan();
+  showToast('遅延の反映を取り消しました');
 }
 
 /* ---------- Aviationstack（航空便情報、v2.12：サーバー側キー方式） ----------
@@ -3680,6 +3890,7 @@ function renderBootError() {
    認証画面（未ログイン）では location.reload() する。 */
 const PTR_THRESHOLD = 72;
 let ptrStartY = null, ptrPull = 0, ptrActive = false, ptrBusy = false, ptrMode = '';
+let ptrInited = false; /* v2.27：boot 再試行時のリスナー重複登録を防ぐ */
 function ptrIsModalOpen() { const m = document.getElementById('modal-root'); return !!(m && m.firstChild); }
 function ptrPaint(mode) {
   const el = document.getElementById('ptr');
@@ -3718,6 +3929,7 @@ async function ptrRefresh() {
   try {
     if (!account) { location.reload(); return; }
     await loadAppConfig();
+    await flushSaves();
     await fetchTrips();
     render();
     showToast('最新の内容を読み込みました');
@@ -3729,6 +3941,7 @@ async function ptrRefresh() {
   }
 }
 function initPullToRefresh() {
+  if (ptrInited) return; ptrInited = true;
   if (!document.getElementById('ptr')) return;
   document.addEventListener('touchstart', (e) => {
     ptrStartY = null;
