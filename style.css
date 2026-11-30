@@ -342,3 +342,9 @@ body.noauth .toast{bottom:26px}
 @media (min-width:1440px){
   .trip-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
 }
+
+/* お問い合わせスレッド（v2.20） */
+.inq-msg{padding:12px 0;border-top:1px solid var(--line)}
+.inq-msg:first-child{padding-top:0;border-top:none}
+.inq-msg .who-line{font-size:13px;color:var(--sub);margin-bottom:4px}
+.inq-msg .body{font-size:14.5px;white-space:pre-wrap;overflow-wrap:anywhere}

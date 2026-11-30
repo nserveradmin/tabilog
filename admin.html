@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>管理画面 - TabiLog</title>
+<meta name="description" content="TabiLog の管理画面です。VPN（Tailscale）接続時のみ開けます。">
+<link rel="icon" href="favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
+<meta name="theme-color" content="#15A3B8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Hiragino Kaku Gothic ProN", "Hiragino Sans",
+      "Noto Sans JP", "Yu Gothic UI", sans-serif;
+    background: #F2F2F7; color: #1C1C22; line-height: 1.7;
+    -webkit-font-smoothing: antialiased;
+  }
+  .hero {
+    background: #15A3B8; color: #fff; text-align: center;
+    padding: 40px 20px 32px;
+  }
+  .hero img {
+    width: 72px; height: 72px; border-radius: 18px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, .25);
+  }
+  .hero h1 { font-size: 24px; font-weight: 700; margin-top: 14px; letter-spacing: .02em; }
+  .hero p { font-size: 14px; opacity: .92; margin-top: 6px; }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 20px 16px 40px; }
+  .card {
+    background: #fff; border-radius: 18px; padding: 22px 20px;
+    box-shadow: 0 2px 10px rgba(20, 30, 40, .06); margin-bottom: 16px;
+  }
+  .card h2 { font-size: 17px; font-weight: 700; margin-bottom: 10px; }
+  .card p { font-size: 14.5px; color: #3A3A42; }
+  .meta { font-size: 13.5px; color: #6E6E78; }
+  label.f {
+    display: block; font-size: 13.5px; font-weight: 600; color: #3A3A42;
+    margin: 14px 0 6px;
+  }
+  input[type="email"], input[type="password"], input[type="text"], textarea {
+    width: 100%; font-size: 16px; padding: 11px 12px;
+    border: 1px solid #D9D9E0; border-radius: 10px; background: #fff; color: #1C1C22;
+    font-family: inherit;
+  }
+  textarea { min-height: 96px; resize: vertical; }
+  input:focus, textarea:focus { outline: 2px solid #15A3B8; outline-offset: 0; border-color: #15A3B8; }
+  .msg { font-size: 14px; margin-top: 14px; display: none; }
+  .msg.err { color: #C0392B; }
+  .msg.ok { color: #0E7E93; }
+  .btn {
+    display: inline-block; background: #15A3B8; color: #fff; text-decoration: none;
+    font-size: 15px; font-weight: 600; padding: 11px 26px; border-radius: 999px;
+    box-shadow: 0 4px 14px rgba(21, 163, 184, .35);
+    border: none; cursor: pointer; font-family: inherit;
+  }
+  .btn:active { background: #0E7E93; }
+  .btn:disabled { opacity: .55; cursor: default; }
+  .btn.block { display: block; width: 100%; margin-top: 20px; }
+  .btn.ghost {
+    background: #fff; color: #1C1C22; border: 1px solid #D9D9E0; box-shadow: none;
+  }
+  .btn.ghost:active { background: #F2F2F7; }
+  .btn.small { font-size: 13.5px; padding: 7px 16px; }
+  .btn.danger-text { color: #C0392B; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px 12px; margin-top: 4px; }
+  @media (max-width: 560px) { .stats { grid-template-columns: 1fr 1fr; } }
+  .stat-num { font-size: 25px; font-weight: 800; line-height: 1.2; font-variant-numeric: tabular-nums; }
+  .stat-label { font-size: 12px; color: #6E6E78; margin-top: 2px; }
+  .row {
+    display: flex; align-items: center; gap: 10px;
+    padding: 12px 0; border-top: 1px solid #EFEFF2;
+  }
+  .row:first-of-type { border-top: none; }
+  .row .who { flex: 1; min-width: 0; }
+  .row .nm { font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+  .row .em { font-size: 13px; color: #6E6E78; overflow-wrap: anywhere; }
+  .row.tap { cursor: pointer; }
+  .tag {
+    display: inline-block; font-size: 11.5px; font-weight: 600; color: #0E7E93;
+    background: rgba(21, 163, 184, .12); border-radius: 999px; padding: 1px 9px; margin-left: 6px;
+    vertical-align: 2px;
+  }
+  .tag.stop, .tag.open { color: #C0392B; background: rgba(192, 57, 43, .10); }
+  .tag.online { color: #1E8449; background: rgba(30, 132, 73, .12); }
+  .tag.closed { color: #6E6E78; background: rgba(110, 110, 120, .12); }
+  .count-badge { font-size: 13px; color: #6E6E78; font-weight: 600; margin-left: 8px; }
+  .head-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .thread-msg { padding: 12px 0; border-top: 1px solid #EFEFF2; }
+  .thread-msg:first-of-type { border-top: none; }
+  .thread-msg .who-line { font-size: 13px; color: #6E6E78; margin-bottom: 4px; }
+  .thread-msg .body { font-size: 14.5px; color: #1C1C22; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(20, 25, 30, .45);
+    display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50;
+  }
+  .modal {
+    background: #fff; border-radius: 18px; padding: 22px 20px; width: 100%; max-width: 560px;
+    max-height: calc(100vh - 32px); overflow-y: auto;
+    box-shadow: 0 12px 40px rgba(20, 30, 40, .25);
+  }
+  .modal h3 { font-size: 17px; font-weight: 700; margin-bottom: 10px; }
+  .modal p { font-size: 14.5px; color: #3A3A42; }
+  .modal .actions { display: flex; gap: 10px; margin-top: 20px; flex-wrap: wrap; }
+  .modal .actions .btn { flex: 1; }
+  footer { text-align: center; font-size: 13px; color: #6E6E78; padding: 4px 16px 12px; }
+</style>
+</head>
+<body>
+  <div class="hero">
+    <img src="icon-512.png" alt="TabiLog のアイコン">
+    <h1>管理画面</h1>
+    <p>このページは VPN（Tailscale）接続時のみ開けます。</p>
+  </div>
+
+  <div class="wrap">
+    <!-- ログイン -->
+    <div class="card" id="login-card" style="display:none">
+      <h2>管理者ログイン</h2>
+      <p>TabiLog の管理者アカウントでログインしてください。</p>
+      <form id="login-form" novalidate>
+        <label class="f" for="li-email">メールアドレス</label>
+        <input type="email" id="li-email" autocomplete="username">
+        <label class="f" for="li-pw">パスワード</label>
+        <input type="password" id="li-pw" autocomplete="current-password">
+        <div class="msg err" id="login-err"></div>
+        <button type="submit" class="btn block" id="login-btn">ログイン</button>
+      </form>
+    </div>
+
+    <!-- 管理本体 -->
+    <div id="admin-main" style="display:none">
+      <div class="card">
+        <div class="head-row">
+          <h2 style="margin-bottom:0">ログイン中</h2>
+          <button class="btn ghost small" id="logout-btn">ログアウト</button>
+        </div>
+        <p class="meta" id="me-line" style="margin-top:8px"></p>
+        <div class="msg err" id="main-err"></div>
+      </div>
+      <div id="admin-body">
+        <div class="card"><p>読み込み中</p></div>
+      </div>
+    </div>
+  </div>
+
+  <footer>TabiLog 管理画面（VPN 専用・運営情報のみ）</footer>
+
+  <div id="modal-root"></div>
+
+<script>
+(function () {
+  var TOKEN_KEY = 'tabilog_admin_token';
+  var token = '';
+  try { token = localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { token = ''; }
+  var me = null;
+  var STATUS_LABEL = { open: '未対応', answered: '対応済み', closed: '終了' };
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function fmtDate(ts) {
+    if (!ts) return '';
+    var d = new Date(ts * 1000);
+    return d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate();
+  }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function fmtDT(ts) {
+    if (!ts) return '';
+    var d = new Date(ts * 1000);
+    return fmtDate(ts) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+  function firstLine(s) {
+    return String(s || '').split('\n')[0];
+  }
+  function api(path, opts) {
+    opts = opts || {};
+    var headers = { 'Content-Type': 'application/json' };
+    if (token) headers['Authorization'] = 'Bearer ' + token;
+    return fetch(path, { method: opts.method || 'GET', headers: headers, body: opts.body || undefined })
+      .then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (body) {
+          return { ok: res.ok, status: res.status, body: body };
+        });
+      });
+  }
+  function show(id, on) { document.getElementById(id).style.display = on ? '' : 'none'; }
+  function setErr(id, msg) {
+    var el = document.getElementById(id);
+    el.textContent = msg || '';
+    el.style.display = msg ? 'block' : 'none';
+  }
+
+  /* ---------- モーダル ---------- */
+  function openModal(html) {
+    closeModal();
+    var root = document.getElementById('modal-root');
+    root.innerHTML = '<div class="modal-bg"><div class="modal">' + html + '</div></div>';
+    root.querySelector('.modal-bg').addEventListener('click', function (ev) {
+      if (ev.target === ev.currentTarget) closeModal();
+    });
+  }
+  function closeModal() {
+    document.getElementById('modal-root').innerHTML = '';
+  }
+  function confirmModal(title, body, okLabel, danger, onOk) {
+    openModal('<h3>' + esc(title) + '</h3><p>' + esc(body) + '</p>' +
+      '<div class="actions"><button class="btn ghost" id="m-cancel">キャンセル</button>' +
+      '<button class="btn" id="m-ok" style="' + (danger ? 'background:#C0392B;box-shadow:none' : '') + '">' + esc(okLabel) + '</button></div>');
+    document.getElementById('m-cancel').addEventListener('click', closeModal);
+    document.getElementById('m-ok').addEventListener('click', function () {
+      var btn = this;
+      btn.disabled = true;
+      Promise.resolve(onOk()).then(function () { closeModal(); });
+    });
+  }
+
+  /* ---------- ログイン ---------- */
+  document.getElementById('login-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    setErr('login-err', '');
+    var email = document.getElementById('li-email').value.trim();
+    var pw = document.getElementById('li-pw').value;
+    if (!email || !pw) { setErr('login-err', 'メールアドレスとパスワードを入力してください。'); return; }
+    var btn = document.getElementById('login-btn');
+    btn.disabled = true;
+    api('api/auth/login', { method: 'POST', body: JSON.stringify({ email: email, password: pw }) })
+      .then(function (r) {
+        btn.disabled = false;
+        if (!r.ok) { setErr('login-err', r.body.error || 'ログインできませんでした。'); return; }
+        token = r.body.token || '';
+        try { localStorage.setItem(TOKEN_KEY, token); } catch (e) {}
+        boot();
+      })
+      .catch(function () {
+        btn.disabled = false;
+        setErr('login-err', 'サーバーに接続できませんでした。VPN 接続を確認してください。');
+      });
+  });
+  document.getElementById('logout-btn').addEventListener('click', function () {
+    token = '';
+    me = null;
+    try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
+    show('admin-main', false);
+    show('login-card', true);
+  });
+
+  /* ---------- 起動・読み込み ---------- */
+  function boot() {
+    if (!token) { show('login-card', true); show('admin-main', false); return; }
+    api('api/auth/me').then(function (r) {
+      if (!r.ok || !r.body.user) {
+        token = '';
+        try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
+        show('login-card', true); show('admin-main', false);
+        return;
+      }
+      me = r.body.user;
+      show('login-card', false);
+      show('admin-main', true);
+      document.getElementById('me-line').textContent = (me.nickname || '') + '（' + (me.email || '') + '）';
+      if (!me.isAdmin) {
+        document.getElementById('admin-body').innerHTML =
+          '<div class="card"><h2>管理者のみ利用できます</h2><p>このアカウントには管理者権限がありません。</p></div>';
+        return;
+      }
+      loadAdmin();
+    }).catch(function () {
+      show('login-card', true); show('admin-main', false);
+      setErr('login-err', 'サーバーに接続できませんでした。VPN 接続を確認してください。');
+    });
+  }
+
+  function loadAdmin() {
+    setErr('main-err', '');
+    Promise.all([api('api/admin/overview'), api('api/admin/users'), api('api/admin/inquiries')])
+      .then(function (rs) {
+        if (rs.some(function (r) { return r.status === 401; })) {
+          token = '';
+          try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
+          show('admin-main', false); show('login-card', true);
+          return;
+        }
+        if (rs.some(function (r) { return !r.ok; })) throw new Error('fetch failed');
+        paintAdmin(rs[0].body, rs[1].body.users || [], rs[2].body.inquiries || []);
+      })
+      .catch(function () {
+        document.getElementById('admin-body').innerHTML =
+          '<div class="card"><p>読み込めませんでした。通信環境を確認してください。</p>' +
+          '<button class="btn ghost small" id="retry-btn" style="margin-top:12px">再試行</button></div>';
+        document.getElementById('retry-btn').addEventListener('click', loadAdmin);
+      });
+  }
+
+  function statusTag(st) {
+    var cls = st === 'open' ? 'tag open' : (st === 'closed' ? 'tag closed' : 'tag');
+    return '<span class="' + cls + '">' + (STATUS_LABEL[st] || st) + '</span>';
+  }
+
+  function paintAdmin(ov, users, inquiries) {
+    var h = '<div class="card"><h2>概要</h2><div class="stats">' +
+      '<div><div class="stat-num">' + (ov.users || 0) + '</div><div class="stat-label">ユーザー</div></div>' +
+      '<div><div class="stat-num">' + (ov.trips || 0) + '</div><div class="stat-label">旅行</div></div>' +
+      '<div><div class="stat-num">' + (ov.online || 0) + '</div><div class="stat-label">オンライン</div></div>' +
+      '<div><div class="stat-num">' + (ov.openInquiries || 0) + '</div><div class="stat-label">未対応のお問い合わせ</div></div>' +
+      '</div></div>';
+
+    h += '<div class="card"><h2>お問い合わせ<span class="count-badge">' + inquiries.length + '件</span></h2>';
+    if (!inquiries.length) h += '<p>お問い合わせはありません。</p>';
+    inquiries.forEach(function (q) {
+      h += '<div class="row tap" data-inq="' + esc(q.id) + '"><div class="who">' +
+        '<div class="nm">' + esc(firstLine(q.body) || '（本文なし）') + statusTag(q.status) + '</div>' +
+        '<div class="em">' + esc(q.userName || '') + '（' + esc(q.userEmail || '') + '）</div>' +
+        '<div class="em">' + fmtDT(q.createdAt) + ' ・ 返信 ' + (q.replyCount || 0) + '件 ・ 最終 ' + fmtDT(q.lastActivityAt) + '</div></div></div>';
+    });
+    h += '</div>';
+
+    h += '<div class="card"><h2>ユーザー<span class="count-badge">' + users.length + '人</span></h2>';
+    if (!users.length) h += '<p>ユーザーがいません。</p>';
+    users.forEach(function (u) {
+      var isSelf = me && u.id === me.id;
+      h += '<div class="row"><div class="who">' +
+        '<div class="nm">' + esc(u.name || '') +
+        (u.suspended ? '<span class="tag stop">停止中</span>' : '') +
+        (u.isAdmin ? '<span class="tag">管理者</span>' : '') +
+        (isSelf ? '<span class="tag">自分</span>' : '') +
+        (u.online ? '<span class="tag online">オンライン</span>' : '') + '</div>' +
+        '<div class="em">' + esc(u.email || '') + '</div>' +
+        '<div class="em">登録 ' + fmtDate(u.createdAt) + ' ・ 旅行 ' + (u.tripCount || 0) + '件 ・ ' +
+        (u.online ? 'オンライン' : (u.lastSeenAt ? '最終アクセス ' + fmtDT(u.lastSeenAt) : '最終アクセス 未記録')) + '</div></div>';
+      h += '<button class="btn ghost small" data-act="reset" data-id="' + esc(u.id) + '">再設定リンク</button>';
+      if (!isSelf && !u.isAdmin) {
+        h += u.suspended
+          ? '<button class="btn ghost small" data-act="resume" data-id="' + esc(u.id) + '">復帰</button>'
+          : '<button class="btn ghost small danger-text" data-act="suspend" data-id="' + esc(u.id) + '">停止</button>';
+      }
+      h += '</div>';
+    });
+    h += '</div>';
+    document.getElementById('admin-body').innerHTML = h;
+  }
+
+  document.getElementById('admin-body').addEventListener('click', function (ev) {
+    var inqRow = ev.target.closest('[data-inq]');
+    if (inqRow) { openInquiry(inqRow.getAttribute('data-inq')); return; }
+    var btn = ev.target.closest('button[data-act]');
+    if (!btn) return;
+    var id = btn.getAttribute('data-id');
+    var act = btn.getAttribute('data-act');
+    if (act === 'reset') issueResetLink(id);
+    else if (act === 'suspend') askToggleSuspend(id, true);
+    else if (act === 'resume') askToggleSuspend(id, false);
+  });
+
+  /* ---------- お問い合わせスレッド ---------- */
+  function openInquiry(id) {
+    api('api/admin/inquiries/' + encodeURIComponent(id)).then(function (r) {
+      if (!r.ok) { setErr('main-err', r.body.error || '読み込めませんでした'); return; }
+      paintInquiry(r.body.inquiry, r.body.replies || []);
+    }).catch(function () { setErr('main-err', 'サーバーに接続できませんでした'); });
+  }
+
+  function msgHtml(who, at, body) {
+    return '<div class="thread-msg"><div class="who-line">' + esc(who) + ' ・ ' + fmtDT(at) + '</div>' +
+      '<div class="body">' + esc(body) + '</div></div>';
+  }
+
+  function paintInquiry(q, replies) {
+    var h = '<h3>お問い合わせ' + statusTag(q.status) + '</h3>' +
+      '<p>' + esc(q.userName || '') + '（' + esc(q.userEmail || '') + '） ・ ' + fmtDT(q.createdAt) + '</p>';
+    h += msgHtml(q.userName || 'ユーザー', q.createdAt, q.body);
+    replies.forEach(function (rp) {
+      h += msgHtml(rp.isAdmin ? '管理者' : (rp.authorName || 'ユーザー'), rp.createdAt, rp.body);
+    });
+    h += '<label class="f" for="inq-reply">返信</label>' +
+      '<textarea id="inq-reply" placeholder="返信内容"></textarea>' +
+      '<div class="msg err" id="inq-err"></div>' +
+      '<div class="actions"><button class="btn ghost" id="inq-close">閉じる</button>' +
+      '<button class="btn" id="inq-send">返信する</button></div>' +
+      '<label class="f">ステータス変更</label>' +
+      '<div class="actions" style="margin-top:8px">' +
+      '<button class="btn ghost small" data-setst="answered">対応済みにする</button>' +
+      '<button class="btn ghost small" data-setst="closed">終了する</button>' +
+      '<button class="btn ghost small" data-setst="open">未対応に戻す</button></div>';
+    openModal(h);
+    document.getElementById('inq-close').addEventListener('click', closeModal);
+    document.getElementById('inq-send').addEventListener('click', function () {
+      var body = document.getElementById('inq-reply').value.trim();
+      var errEl = document.getElementById('inq-err');
+      errEl.style.display = 'none';
+      if (!body) {
+        errEl.textContent = '返信内容を入力してください。';
+        errEl.style.display = 'block';
+        return;
+      }
+      var btn = this;
+      btn.disabled = true;
+      api('api/admin/inquiries/' + encodeURIComponent(q.id) + '/replies', {
+        method: 'POST', body: JSON.stringify({ body: body })
+      }).then(function (r) {
+        if (!r.ok) {
+          btn.disabled = false;
+          errEl.textContent = r.body.error || '返信できませんでした';
+          errEl.style.display = 'block';
+          return;
+        }
+        closeModal();
+        loadAdmin();
+      }).catch(function () {
+        btn.disabled = false;
+        errEl.textContent = 'サーバーに接続できませんでした';
+        errEl.style.display = 'block';
+      });
+    });
+    document.querySelectorAll('[data-setst]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var st = b.getAttribute('data-setst');
+        api('api/admin/inquiries/' + encodeURIComponent(q.id) + '/status', {
+          method: 'POST', body: JSON.stringify({ status: st })
+        }).then(function (r) {
+          if (!r.ok) { setErr('main-err', r.body.error || '変更できませんでした'); return; }
+          closeModal();
+          loadAdmin();
+        }).catch(function () { setErr('main-err', 'サーバーに接続できませんでした'); });
+      });
+    });
+  }
+
+  /* ---------- ユーザー操作 ---------- */
+  function issueResetLink(userId) {
+    api('api/admin/users/' + encodeURIComponent(userId) + '/reset-link', { method: 'POST', body: JSON.stringify({}) })
+      .then(function (r) {
+        if (!r.ok) { setErr('main-err', r.body.error || 'リンクを発行できませんでした'); return; }
+        var url = r.body.url || '';
+        openModal('<h3>パスワード再設定リンク</h3>' +
+          '<p>' + esc(r.body.email || '') + ' 用の再設定リンクです。有効期限は30分で、1回だけ使えます。本人にだけ渡してください。</p>' +
+          '<label class="f">リンク</label>' +
+          '<input type="text" readonly id="m-url" value="' + esc(url) + '">' +
+          '<div class="actions"><button class="btn ghost" id="m-close">閉じる</button>' +
+          '<button class="btn" id="m-copy">コピー</button></div>');
+        document.getElementById('m-url').addEventListener('click', function () { this.select(); });
+        document.getElementById('m-close').addEventListener('click', closeModal);
+        document.getElementById('m-copy').addEventListener('click', function () {
+          var input = document.getElementById('m-url');
+          input.select();
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(url).then(function () { closeModal(); });
+          } else {
+            document.execCommand('copy');
+            closeModal();
+          }
+        });
+      })
+      .catch(function () { setErr('main-err', 'サーバーに接続できませんでした'); });
+  }
+
+  function askToggleSuspend(userId, suspend) {
+    confirmModal(
+      suspend ? 'アカウントを停止' : 'アカウントを復帰',
+      suspend
+        ? 'このユーザーはログインも API の利用もできなくなります。旅行データは削除されません。'
+        : 'このユーザーが再びログインして利用できるようになります。',
+      suspend ? '停止する' : '復帰する',
+      suspend,
+      function () {
+        return api('api/admin/users/' + encodeURIComponent(userId) + '/suspend', {
+          method: 'POST', body: JSON.stringify({ suspended: suspend })
+        }).then(function (r) {
+          if (!r.ok) { setErr('main-err', r.body.error || '操作できませんでした'); return; }
+          loadAdmin();
+        }).catch(function () { setErr('main-err', 'サーバーに接続できませんでした'); });
+      }
+    );
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>

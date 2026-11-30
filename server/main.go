@@ -1,9 +1,10 @@
-// TabiLog サーバー v2.18
+// TabiLog サーバー v2.20
 // Go + SQLite 単一バイナリ。アカウント認証（JWT/bcrypt）、旅行の保存と共有（役割ベース権限）を提供する。
 // フロントエンドは ./web から静的配信し、/api/* を API として処理する（1プロセス構成）。
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -55,6 +56,8 @@ type Server struct {
 	navitimeBase   string
 	yahooAppID     string
 	yahooBase      string
+	groqKey        string
+	groqBase       string
 	proxyLimiter   *rateLimiter
 	upstream       *http.Client
 	adminEmails    map[string]bool
@@ -204,6 +207,10 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 			writeErr(w, http.StatusForbidden, "アカウントが停止されています")
 			return
 		}
+		/* v2.20：最終アクセスを記録する（オンライン表示用）。書き込み頻度を抑えるため、
+		   前回更新から60秒以上空いている場合だけ現在時刻に更新する */
+		now := time.Now().Unix()
+		_, _ = s.db.Exec(`UPDATE users SET last_seen_at=? WHERE id=? AND last_seen_at<=?`, now, uid, now-60)
 		ctx := context.WithValue(r.Context(), userIDKey, uid)
 		next(w, r.WithContext(ctx))
 	}
@@ -549,6 +556,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		"flightsEnabled": s.aviationKey != "",
 		"transitEnabled": s.rapidKey != "",
 		"yahooEnabled":   s.yahooAppID != "",
+		"aiEnabled":      s.groqKey != "",
 	})
 }
 
@@ -999,6 +1007,167 @@ func (s *Server) fetchNavitime(start, goal, startTime string) ([]byte, int, erro
 		}
 	}
 	return body, status, nil
+}
+
+/* ---------- AI おすすめ（v2.20、Groq） ----------
+   旅行の目的地・日程・既存の予定タイトルを材料に、実在スポットの提案 {name, reason} を返す。
+   キーは env GROQ_API_KEY のみ。検証用に GROQ_API_BASE で上流を差し替えられる。 */
+
+const groqModel = "openai/gpt-oss-120b"
+
+type aiSpot struct {
+	Name   string `json:"name"`
+	Reason string `json:"reason"`
+}
+
+func (s *Server) handleAIRecommend(w http.ResponseWriter, r *http.Request) {
+	if !s.proxyPre(w, r, s.groqKey) {
+		return
+	}
+	var req struct {
+		TripID string `json:"tripId"`
+	}
+	if err := readJSON(r, &req); err != nil || strings.TrimSpace(req.TripID) == "" {
+		writeErr(w, http.StatusBadRequest, "リクエストが不正です")
+		return
+	}
+	/* 材料にできるのは、自分がメンバーの旅行だけ（他人の旅行は存在を隠して 404） */
+	if _, role, err := s.tripRole(req.TripID, userID(r)); err != nil || role == "" {
+		writeErr(w, http.StatusNotFound, "旅行が見つかりません")
+		return
+	}
+	t, err := s.loadTrip(req.TripID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	dest := strings.TrimSpace(t.Destination)
+	if dest == "" {
+		dest = strings.TrimSpace(t.Name)
+	}
+	if dest == "" {
+		writeErr(w, http.StatusBadRequest, "旅行の目的地が未設定のため、おすすめを作れません")
+		return
+	}
+	var tripData struct {
+		Items []struct {
+			Title string `json:"title"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(t.Data, &tripData)
+	titles := []string{}
+	seenTitle := map[string]bool{}
+	for _, it := range tripData.Items {
+		title := strings.TrimSpace(it.Title)
+		if title != "" && !seenTitle[title] {
+			seenTitle[title] = true
+			titles = append(titles, title)
+		}
+		if len(titles) >= 40 {
+			break
+		}
+	}
+	period := ""
+	if t.Start != "" && t.End != "" {
+		period = t.Start + " から " + t.End
+	} else if t.Start != "" {
+		period = t.Start + " から"
+	}
+	userPrompt := "目的地：" + dest + "\n"
+	if strings.TrimSpace(t.Name) != "" && strings.TrimSpace(t.Name) != dest {
+		userPrompt += "旅行名：" + strings.TrimSpace(t.Name) + "\n"
+	}
+	if period != "" {
+		userPrompt += "日程：" + period + "\n"
+	}
+	if len(titles) > 0 {
+		userPrompt += "すでに予定に入っている場所・スポット：" + strings.Join(titles, "、") + "\n"
+	}
+	userPrompt += "この旅行におすすめの観光スポットや体験を最大8件提案してください。"
+
+	payload := map[string]interface{}{
+		"model": groqModel,
+		"messages": []map[string]string{
+			{"role": "system", "content": "あなたは日本の旅行プランナーです。回答は必ず JSON オブジェクト {\"spots\": [{\"name\": \"スポット名\", \"reason\": \"おすすめ理由\"}]} の形式だけで返してください。実在する有名な観光スポット・体験を中心に提案し、すでに予定に入っている場所とは重複させないでください。営業時間・料金・予約可否・混雑状況など、その場で確認できない具体的な情報は断定して書かないでください。理由は各スポット1〜2文で簡潔に書いてください。"},
+			{"role": "user", "content": userPrompt},
+		},
+		"temperature":     0.7,
+		"response_format": map[string]string{"type": "json_object"},
+	}
+	payloadBytes, _ := json.Marshal(payload)
+	httpReq, err := http.NewRequest(http.MethodPost, strings.TrimSuffix(s.groqBase, "/")+"/chat/completions", bytes.NewReader(payloadBytes))
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "AI サービスに接続できませんでした")
+		return
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+s.groqKey)
+	/* LLM の応答は共有の10秒では足りないことがあるため、この呼び出し専用に長めのタイムアウトを使う */
+	client := &http.Client{Timeout: 60 * time.Second}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "AI サービスに接続できませんでした")
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		writeErr(w, http.StatusBadGateway, "AI サービスでエラーが発生しました")
+		return
+	}
+	var chat struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&chat); err != nil || len(chat.Choices) == 0 {
+		writeErr(w, http.StatusBadGateway, "AI の応答を読み取れませんでした")
+		return
+	}
+	spots := parseAISpots(chat.Choices[0].Message.Content)
+	if len(spots) == 0 {
+		writeErr(w, http.StatusBadGateway, "おすすめを取得できませんでした")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"spots": spots})
+}
+
+/*
+parseAISpots は LLM の応答テキストから {name, reason} の配列を取り出して正規化する。
+
+	{"spots":[...]} 形式を基本とし、素の配列やコードフェンス付きでも拾えるようにする。
+*/
+func parseAISpots(content string) []aiSpot {
+	text := strings.TrimSpace(content)
+	text = strings.TrimPrefix(text, "```json")
+	text = strings.TrimPrefix(text, "```")
+	text = strings.TrimSuffix(text, "```")
+	text = strings.TrimSpace(text)
+	var raw []aiSpot
+	var obj struct {
+		Spots []aiSpot `json:"spots"`
+	}
+	if err := json.Unmarshal([]byte(text), &obj); err == nil && len(obj.Spots) > 0 {
+		raw = obj.Spots
+	} else if err := json.Unmarshal([]byte(text), &raw); err != nil {
+		return nil
+	}
+	spots := []aiSpot{}
+	seen := map[string]bool{}
+	for _, sp := range raw {
+		name := truncRunes(strings.TrimSpace(sp.Name), 100)
+		reason := truncRunes(strings.TrimSpace(sp.Reason), 300)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		spots = append(spots, aiSpot{Name: name, Reason: reason})
+		if len(spots) >= 8 {
+			break
+		}
+	}
+	return spots
 }
 
 func (s *Server) handleTransitRoute(w http.ResponseWriter, r *http.Request) {
@@ -1772,7 +1941,8 @@ func (s *Server) handleAcceptInviteLink(w http.ResponseWriter, r *http.Request) 
 /* ---------- 管理者API（v2.14、env ADMIN_EMAILS で有効化） ---------- */
 
 func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
-	var users, tripsN, members, suspendedUsers int
+	/* v2.20：管理画面は運営情報だけを扱う。旅行は総数のみで、一覧・タイトル・内容は出さない */
+	var users, tripsN, online, openInquiries int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&users); err != nil {
 		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
 		return
@@ -1781,45 +1951,51 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
 		return
 	}
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM trip_members`).Scan(&members); err != nil {
+	/* オンライン＝最終アクセスが5分以内 */
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE last_seen_at>=?`, time.Now().Unix()-300).Scan(&online); err != nil {
 		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
 		return
 	}
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE suspended!=0`).Scan(&suspendedUsers); err != nil {
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM inquiries WHERE status='open'`).Scan(&openInquiries); err != nil {
 		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"users": users, "trips": tripsN, "members": members, "suspendedUsers": suspendedUsers,
+		"users": users, "trips": tripsN, "online": online, "openInquiries": openInquiries,
 	})
 }
 
 type adminUserOut struct {
-	ID        string `json:"id"`
-	Email     string `json:"email"`
-	Name      string `json:"name"`
-	CreatedAt int64  `json:"createdAt"`
-	Suspended bool   `json:"suspended"`
-	IsAdmin   bool   `json:"isAdmin"`
-	TripCount int    `json:"tripCount"`
+	ID         string `json:"id"`
+	Email      string `json:"email"`
+	Name       string `json:"name"`
+	CreatedAt  int64  `json:"createdAt"`
+	Suspended  bool   `json:"suspended"`
+	IsAdmin    bool   `json:"isAdmin"`
+	TripCount  int    `json:"tripCount"`
+	LastSeenAt int64  `json:"lastSeenAt"`
+	Online     bool   `json:"online"`
 }
 
 func (s *Server) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.db.Query(`SELECT u.id, u.email, u.nickname, u.created_at, u.suspended,
-		(SELECT COUNT(*) FROM trips WHERE owner_id=u.id) + (SELECT COUNT(*) FROM trip_members WHERE user_id=u.id)
+		(SELECT COUNT(*) FROM trips WHERE owner_id=u.id) + (SELECT COUNT(*) FROM trip_members WHERE user_id=u.id),
+		u.last_seen_at
 		FROM users u ORDER BY u.created_at ASC, u.id ASC`)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
 		return
 	}
 	defer rows.Close()
+	onlineSince := time.Now().Unix() - 300
 	users := []adminUserOut{}
 	for rows.Next() {
 		var u adminUserOut
 		var susp int
-		if err := rows.Scan(&u.ID, &u.Email, &u.Name, &u.CreatedAt, &susp, &u.TripCount); err == nil {
+		if err := rows.Scan(&u.ID, &u.Email, &u.Name, &u.CreatedAt, &susp, &u.TripCount, &u.LastSeenAt); err == nil {
 			u.Suspended = susp != 0
 			u.IsAdmin = s.isAdminEmail(u.Email)
+			u.Online = u.LastSeenAt >= onlineSince
 			users = append(users, u)
 		}
 	}
@@ -1866,31 +2042,244 @@ func (s *Server) handleAdminSuspend(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok", "suspended": req.Suspended})
 }
 
-type adminTripOut struct {
-	ID          string `json:"id"`
-	Title       string `json:"title"`
-	OwnerEmail  string `json:"ownerEmail"`
-	MemberCount int    `json:"memberCount"`
-	UpdatedAt   int64  `json:"updatedAt"`
+/* ---------- お問い合わせ（v2.20、アプリ内のみ・メール通知なし） ----------
+   ユーザーは自分の問い合わせだけを見られる。管理側は管理リスナーでのみ提供する。
+   管理者が返信すると status=answered、ユーザーが追加返信すると open に戻る。 */
+
+const inquiryBodyMax = 5000
+
+type inquiryOut struct {
+	ID         string `json:"id"`
+	UserID     string `json:"userId"`
+	UserName   string `json:"userName"`
+	UserEmail  string `json:"userEmail"`
+	Body       string `json:"body"`
+	Status     string `json:"status"`
+	CreatedAt  int64  `json:"createdAt"`
+	ReplyCount int    `json:"replyCount"`
+	LastAt     int64  `json:"lastActivityAt"`
 }
 
-func (s *Server) handleAdminTrips(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.Query(`SELECT t.id, t.name, COALESCE(u.email, ''),
-		(SELECT COUNT(*) FROM trip_members WHERE trip_id=t.id), t.updated_at
-		FROM trips t LEFT JOIN users u ON u.id=t.owner_id ORDER BY t.updated_at DESC`)
+type inquiryReplyOut struct {
+	ID         string `json:"id"`
+	IsAdmin    bool   `json:"isAdmin"`
+	AuthorName string `json:"authorName"`
+	Body       string `json:"body"`
+	CreatedAt  int64  `json:"createdAt"`
+}
+
+func (s *Server) inquiryByID(id string) (inquiryOut, error) {
+	var q inquiryOut
+	err := s.db.QueryRow(`SELECT q.id, q.user_id, COALESCE(u.nickname, ''), COALESCE(u.email, ''), q.body, q.status, q.created_at,
+		(SELECT COUNT(*) FROM inquiry_replies WHERE inquiry_id=q.id),
+		COALESCE((SELECT MAX(created_at) FROM inquiry_replies WHERE inquiry_id=q.id), q.created_at)
+		FROM inquiries q LEFT JOIN users u ON u.id=q.user_id WHERE q.id=?`, id).
+		Scan(&q.ID, &q.UserID, &q.UserName, &q.UserEmail, &q.Body, &q.Status, &q.CreatedAt, &q.ReplyCount, &q.LastAt)
+	return q, err
+}
+
+func (s *Server) inquiryReplies(id string) ([]inquiryReplyOut, error) {
+	rows, err := s.db.Query(`SELECT r.id, r.is_admin, COALESCE(u.nickname, ''), r.body, r.created_at
+		FROM inquiry_replies r LEFT JOIN users u ON u.id=r.author_id
+		WHERE r.inquiry_id=? ORDER BY r.created_at ASC, r.id ASC`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	replies := []inquiryReplyOut{}
+	for rows.Next() {
+		var rp inquiryReplyOut
+		var isAdmin int
+		if err := rows.Scan(&rp.ID, &isAdmin, &rp.AuthorName, &rp.Body, &rp.CreatedAt); err == nil {
+			rp.IsAdmin = isAdmin != 0
+			replies = append(replies, rp)
+		}
+	}
+	return replies, nil
+}
+
+func readInquiryBody(r *http.Request) (string, bool) {
+	var req struct {
+		Body string `json:"body"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		return "", false
+	}
+	body := strings.TrimSpace(req.Body)
+	if body == "" || len([]rune(body)) > inquiryBodyMax {
+		return "", false
+	}
+	return body, true
+}
+
+func (s *Server) handleListInquiries(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.Query(`SELECT q.id, q.user_id, COALESCE(u.nickname, ''), COALESCE(u.email, ''), q.body, q.status, q.created_at,
+		(SELECT COUNT(*) FROM inquiry_replies WHERE inquiry_id=q.id),
+		COALESCE((SELECT MAX(created_at) FROM inquiry_replies WHERE inquiry_id=q.id), q.created_at)
+		FROM inquiries q LEFT JOIN users u ON u.id=q.user_id
+		WHERE q.user_id=? ORDER BY COALESCE((SELECT MAX(created_at) FROM inquiry_replies WHERE inquiry_id=q.id), q.created_at) DESC`, userID(r))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
 		return
 	}
 	defer rows.Close()
-	trips := []adminTripOut{}
+	list := []inquiryOut{}
 	for rows.Next() {
-		var t adminTripOut
-		if err := rows.Scan(&t.ID, &t.Title, &t.OwnerEmail, &t.MemberCount, &t.UpdatedAt); err == nil {
-			trips = append(trips, t)
+		var q inquiryOut
+		if err := rows.Scan(&q.ID, &q.UserID, &q.UserName, &q.UserEmail, &q.Body, &q.Status, &q.CreatedAt, &q.ReplyCount, &q.LastAt); err == nil {
+			list = append(list, q)
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"trips": trips})
+	writeJSON(w, http.StatusOK, map[string]interface{}{"inquiries": list})
+}
+
+func (s *Server) handleCreateInquiry(w http.ResponseWriter, r *http.Request) {
+	body, ok := readInquiryBody(r)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "お問い合わせ内容を入力してください（5000文字まで）")
+		return
+	}
+	id := randomID("inq_")
+	if _, err := s.db.Exec(`INSERT INTO inquiries(id, user_id, body, status, created_at) VALUES(?,?,?,'open',?)`,
+		id, userID(r), body, time.Now().Unix()); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	q, err := s.inquiryByID(id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]interface{}{"inquiry": q})
+}
+
+/* 自分の問い合わせでなければ存在自体を隠す（404） */
+func (s *Server) ownInquiry(w http.ResponseWriter, r *http.Request) (inquiryOut, bool) {
+	q, err := s.inquiryByID(r.PathValue("id"))
+	if err != nil || q.UserID != userID(r) {
+		writeErr(w, http.StatusNotFound, "お問い合わせが見つかりません")
+		return inquiryOut{}, false
+	}
+	return q, true
+}
+
+func (s *Server) handleGetInquiry(w http.ResponseWriter, r *http.Request) {
+	q, ok := s.ownInquiry(w, r)
+	if !ok {
+		return
+	}
+	replies, err := s.inquiryReplies(q.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"inquiry": q, "replies": replies})
+}
+
+func (s *Server) handleInquiryReply(w http.ResponseWriter, r *http.Request) {
+	q, ok := s.ownInquiry(w, r)
+	if !ok {
+		return
+	}
+	body, valid := readInquiryBody(r)
+	if !valid {
+		writeErr(w, http.StatusBadRequest, "返信内容を入力してください（5000文字まで）")
+		return
+	}
+	if _, err := s.db.Exec(`INSERT INTO inquiry_replies(id, inquiry_id, author_id, is_admin, body, created_at) VALUES(?,?,?,0,?,?)`,
+		randomID("inr_"), q.ID, userID(r), body, time.Now().Unix()); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	/* ユーザーが追加返信したら未対応（open）に戻す */
+	if _, err := s.db.Exec(`UPDATE inquiries SET status='open' WHERE id=?`, q.ID); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok"})
+}
+
+func (s *Server) handleAdminInquiries(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.Query(`SELECT q.id, q.user_id, COALESCE(u.nickname, ''), COALESCE(u.email, ''), q.body, q.status, q.created_at,
+		(SELECT COUNT(*) FROM inquiry_replies WHERE inquiry_id=q.id),
+		COALESCE((SELECT MAX(created_at) FROM inquiry_replies WHERE inquiry_id=q.id), q.created_at)
+		FROM inquiries q LEFT JOIN users u ON u.id=q.user_id
+		ORDER BY (q.status='open') DESC, COALESCE((SELECT MAX(created_at) FROM inquiry_replies WHERE inquiry_id=q.id), q.created_at) DESC`)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	defer rows.Close()
+	list := []inquiryOut{}
+	for rows.Next() {
+		var q inquiryOut
+		if err := rows.Scan(&q.ID, &q.UserID, &q.UserName, &q.UserEmail, &q.Body, &q.Status, &q.CreatedAt, &q.ReplyCount, &q.LastAt); err == nil {
+			list = append(list, q)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"inquiries": list})
+}
+
+func (s *Server) handleAdminInquiry(w http.ResponseWriter, r *http.Request) {
+	q, err := s.inquiryByID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "お問い合わせが見つかりません")
+		return
+	}
+	replies, err := s.inquiryReplies(q.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"inquiry": q, "replies": replies})
+}
+
+func (s *Server) handleAdminInquiryReply(w http.ResponseWriter, r *http.Request) {
+	q, err := s.inquiryByID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "お問い合わせが見つかりません")
+		return
+	}
+	body, valid := readInquiryBody(r)
+	if !valid {
+		writeErr(w, http.StatusBadRequest, "返信内容を入力してください（5000文字まで）")
+		return
+	}
+	if _, err := s.db.Exec(`INSERT INTO inquiry_replies(id, inquiry_id, author_id, is_admin, body, created_at) VALUES(?,?,?,1,?,?)`,
+		randomID("inr_"), q.ID, userID(r), body, time.Now().Unix()); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	/* 管理者が返信したら対応済み（answered）にする */
+	if _, err := s.db.Exec(`UPDATE inquiries SET status='answered' WHERE id=?`, q.ID); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok"})
+}
+
+func (s *Server) handleAdminInquiryStatus(w http.ResponseWriter, r *http.Request) {
+	q, err := s.inquiryByID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "お問い合わせが見つかりません")
+		return
+	}
+	var req struct {
+		Status string `json:"status"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "リクエストが不正です")
+		return
+	}
+	if req.Status != "open" && req.Status != "answered" && req.Status != "closed" {
+		writeErr(w, http.StatusBadRequest, "ステータスが不正です")
+		return
+	}
+	if _, err := s.db.Exec(`UPDATE inquiries SET status=? WHERE id=?`, req.Status, q.ID); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok", "inquiryStatus": req.Status})
 }
 
 /* ---------- 起動 ---------- */
@@ -1900,6 +2289,21 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
+/*
+blockAdminPaths は公開リスナーで管理系パスを 404 にする前段ミドルウェア（v2.20）。
+
+	FileServer が web/admin.html を配信してしまうことも、ここで防ぐ。
+*/
+func blockAdminPaths(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/admin" || r.URL.Path == "/admin.html" || strings.HasPrefix(r.URL.Path, "/api/admin/") {
+			http.NotFound(w, r)
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -1916,6 +2320,58 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+/* detectTailnetIP はこのマシンの tailnet IPv4（100.64.0.0/10）を探して返す。無ければ空文字。 */
+func detectTailnetIP() string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return ""
+	}
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return ip4.String()
+		}
+	}
+	return ""
+}
+
+/*
+startAdminListener は管理専用リスナーを起動する。
+
+	バインド先は env ADMIN_BIND を優先し、無ければ検出した tailnet IP の :18084。
+	検出・バインドに失敗しても本体は止めず、管理リスナーなしで継続する。
+	tailnet 内は WireGuard で暗号化されるため、HTTP のまま運用する。
+*/
+func startAdminListener(handler http.Handler) {
+	addr := os.Getenv("ADMIN_BIND")
+	if addr == "" {
+		ip := detectTailnetIP()
+		if ip == "" {
+			log.Printf("管理リスナー: tailnet IP が検出できないため無効です（env ADMIN_BIND で指定できます）")
+			return
+		}
+		addr = ip + ":18084"
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Printf("管理リスナー: %s にバインドできませんでした（管理ページなしで継続します）: %v", addr, err)
+		return
+	}
+	log.Printf("TabiLog admin listening on %s (tailnet only)", addr)
+	go func() {
+		srv := &http.Server{Handler: securityHeaders(handler)}
+		if err := srv.Serve(ln); err != nil {
+			log.Printf("管理リスナーが終了しました: %v", err)
+		}
+	}()
 }
 
 func main() {
@@ -1983,6 +2439,24 @@ func main() {
 		result TEXT NOT NULL,
 		created_at INTEGER NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS inquiries(
+		id TEXT PRIMARY KEY,
+		user_id TEXT NOT NULL,
+		body TEXT NOT NULL,
+		status TEXT NOT NULL DEFAULT 'open',
+		created_at INTEGER NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_inquiries_user ON inquiries(user_id);
+	CREATE INDEX IF NOT EXISTS idx_inquiries_status ON inquiries(status);
+	CREATE TABLE IF NOT EXISTS inquiry_replies(
+		id TEXT PRIMARY KEY,
+		inquiry_id TEXT NOT NULL,
+		author_id TEXT NOT NULL,
+		is_admin INTEGER NOT NULL DEFAULT 0,
+		body TEXT NOT NULL,
+		created_at INTEGER NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_inquiry_replies_inquiry ON inquiry_replies(inquiry_id);
 	`
 	if _, err := db.Exec(schema); err != nil {
 		log.Fatal(err)
@@ -2006,6 +2480,29 @@ func main() {
 		rows.Close()
 		if !found {
 			if _, err := db.Exec(`ALTER TABLE users ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0`); err != nil {
+				log.Fatal(err)
+			}
+		}
+	}
+	/* v2.20：users.last_seen_at の冪等移行（オンライン表示用、0＝未記録） */
+	{
+		rows, err := db.Query(`PRAGMA table_info(users)`)
+		if err != nil {
+			log.Fatal(err)
+		}
+		found := false
+		for rows.Next() {
+			var cid int
+			var name, colType string
+			var notNull, pk int
+			var dflt sql.NullString
+			if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err == nil && name == "last_seen_at" {
+				found = true
+			}
+		}
+		rows.Close()
+		if !found {
+			if _, err := db.Exec(`ALTER TABLE users ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0`); err != nil {
 				log.Fatal(err)
 			}
 		}
@@ -2044,6 +2541,8 @@ func main() {
 		navitimeBase:   envOr("NAVITIME_API_BASE", navitimeDefaultBase),
 		yahooAppID:     os.Getenv("YAHOO_APP_ID"),
 		yahooBase:      envOr("YAHOO_API_BASE", yahooDefaultBase),
+		groqKey:        os.Getenv("GROQ_API_KEY"),
+		groqBase:       envOr("GROQ_API_BASE", "https://api.groq.com/openai/v1"),
 		proxyLimiter:   newRateLimiter(),
 		upstream:       &http.Client{Timeout: 10 * time.Second},
 		adminEmails:    adminEmails,
@@ -2079,11 +2578,15 @@ func main() {
 	mux.HandleFunc("POST /api/maps/geocode", s.auth(s.handleMapsGeocode))
 	mux.HandleFunc("POST /api/flights/lookup", s.auth(s.handleFlightLookup))
 	mux.HandleFunc("POST /api/transit/route", s.auth(s.handleTransitRoute))
-	mux.HandleFunc("GET /api/admin/overview", s.auth(s.admin(s.handleAdminOverview)))
-	mux.HandleFunc("GET /api/admin/users", s.auth(s.admin(s.handleAdminUsers)))
-	mux.HandleFunc("POST /api/admin/users/{id}/suspend", s.auth(s.admin(s.handleAdminSuspend)))
-	mux.HandleFunc("POST /api/admin/users/{id}/reset-link", s.auth(s.admin(s.handleAdminResetLink)))
-	mux.HandleFunc("GET /api/admin/trips", s.auth(s.admin(s.handleAdminTrips)))
+	mux.HandleFunc("POST /api/ai/recommend", s.auth(s.handleAIRecommend))
+	/* お問い合わせ（v2.20）：ユーザー側は本人のものだけ。管理側は管理リスナーのみ */
+	mux.HandleFunc("GET /api/inquiries", s.auth(s.handleListInquiries))
+	mux.HandleFunc("POST /api/inquiries", s.auth(s.handleCreateInquiry))
+	mux.HandleFunc("GET /api/inquiries/{id}", s.auth(s.handleGetInquiry))
+	mux.HandleFunc("POST /api/inquiries/{id}/replies", s.auth(s.handleInquiryReply))
+	/* v2.20：管理 API と管理ページは公開リスナーでは提供しない（認証以前に到達不可＝404）。
+	   管理系は tailnet 専用リスナー（adminMux）でのみ提供する。塞ぎ方はルート登録ではなく
+	   公開リスナー全体の前段ミドルウェア（blockAdminPaths）で行う（下記）。 */
 	mux.HandleFunc("GET /manifest.webmanifest", func(w http.ResponseWriter, r *http.Request) {
 		/* FileServer の MIME 推定に頼らず、PWA 用の Content-Type を明示する */
 		w.Header().Set("Content-Type", "application/manifest+json")
@@ -2114,9 +2617,43 @@ func main() {
 	})
 	mux.Handle("GET /", noCache(http.FileServer(http.Dir("web"))))
 
+	/* ---------- 管理リスナー（v2.20、tailnet 専用） ----------
+	   管理ページ（/admin）と管理 API（/api/admin/*）は、tailnet IP にバインドした
+	   第2リスナーでのみ提供する。公開側（Funnel）からは到達できない。
+	   管理ページのログインに必要な認証エンドポイントだけは管理側にも置く。 */
+	adminMux := http.NewServeMux()
+	serveAdminPage := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		http.ServeFile(w, r, "web/admin.html")
+	}
+	adminMux.HandleFunc("GET /admin", serveAdminPage)
+	adminMux.HandleFunc("GET /admin.html", serveAdminPage)
+	/* 管理ページが参照するアイコンだけは管理側でも配信する（他の静的ファイル・通常 API は 404） */
+	for _, f := range []string{"favicon.ico", "favicon-32.png", "icon-512.png"} {
+		name := f
+		adminMux.HandleFunc("GET /"+name, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-cache")
+			http.ServeFile(w, r, "web/"+name)
+		})
+	}
+	adminMux.HandleFunc("POST /api/auth/login", s.handleLogin)
+	adminMux.HandleFunc("GET /api/auth/me", s.auth(s.handleMe))
+	adminMux.HandleFunc("GET /api/admin/overview", s.auth(s.admin(s.handleAdminOverview)))
+	adminMux.HandleFunc("GET /api/admin/users", s.auth(s.admin(s.handleAdminUsers)))
+	adminMux.HandleFunc("POST /api/admin/users/{id}/suspend", s.auth(s.admin(s.handleAdminSuspend)))
+	adminMux.HandleFunc("POST /api/admin/users/{id}/reset-link", s.auth(s.admin(s.handleAdminResetLink)))
+	/* v2.20：旅行エンドポイントは管理側にも置かない（旅行の内容は管理画面で扱わない）。
+	   お問い合わせの管理は管理リスナーでのみ提供する */
+	adminMux.HandleFunc("GET /api/admin/inquiries", s.auth(s.admin(s.handleAdminInquiries)))
+	adminMux.HandleFunc("GET /api/admin/inquiries/{id}", s.auth(s.admin(s.handleAdminInquiry)))
+	adminMux.HandleFunc("POST /api/admin/inquiries/{id}/replies", s.auth(s.admin(s.handleAdminInquiryReply)))
+	adminMux.HandleFunc("POST /api/admin/inquiries/{id}/status", s.auth(s.admin(s.handleAdminInquiryStatus)))
+	startAdminListener(adminMux)
+
 	addr := envOr("LISTEN_ADDR", "127.0.0.1:18082")
 	log.Printf("TabiLog server listening on %s (db=%s)", addr, dbPath)
-	srv := &http.Server{Addr: addr, Handler: securityHeaders(mux)}
+	srv := &http.Server{Addr: addr, Handler: securityHeaders(blockAdminPaths(mux))}
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}

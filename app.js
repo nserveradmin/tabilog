@@ -1,5 +1,5 @@
 'use strict';
-/* TabiLog v2.19 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.20 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps連携（サーバー経由） / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
@@ -112,7 +112,7 @@ try {
   account = JSON.parse(localStorage.getItem(USER_LS) || 'null');
 } catch (e) { authToken = ''; account = null; }
 let trips = [];              /* サーバーから取得した旅行（data を内包） */
-let appConfig = { googleEnabled: false, mapsEnabled: false, flightsEnabled: false, transitEnabled: false, yahooEnabled: false };
+let appConfig = { googleEnabled: false, mapsEnabled: false, flightsEnabled: false, transitEnabled: false, yahooEnabled: false, aiEnabled: false };
 let membersCache = {};
 let state = { tab: 'home', tripId: null, day: null, sub: 'schedule' };
 let booted = false;
@@ -551,7 +551,7 @@ function render() {
   if (state.tab === 'home') renderHome();
   else if (state.tab === 'plan') renderPlan();
   else if (state.tab === 'settings') renderSettings();
-  else if (state.tab === 'admin') renderAdmin();
+  else if (state.tab === 'inquiries') renderInquiries();
   window.scrollTo(0, 0);
 }
 function roleTags(t) {
@@ -886,6 +886,7 @@ function renderPlanDiscover(t) {
         ['観光スポット', 'グルメ', 'ホテル'].map(k => { const q = t.destination + ' ' + k; return '<button class="chip" data-q="' + esc(q) + '" onclick="discoverChip(this)">' + esc(q) + '</button>'; }).join('') + '</div>';
     }
     h += '<div id="d-results"></div>';
+    h += aiRecommendHtml(t);
     h += candidatesHtml(t);
     if (prov === 'yahoo') h += yahooCreditHtml();
     return h;
@@ -894,7 +895,7 @@ function renderPlanDiscover(t) {
     '<div class="card"><label class="f" style="margin-top:0">エリア・キーワード</label>' +
     '<input type="text" id="d-q" placeholder="例：京都 観光スポット">' +
     '<div class="ferr" id="err-dq"></div>' +
-    '<button class="btn block" onclick="discoverSearch()">Googleマップで探す</button></div>' + candidatesHtml(t);
+    '<button class="btn block" onclick="discoverSearch()">Googleマップで探す</button></div>' + aiRecommendHtml(t) + candidatesHtml(t);
 }
 function setDay(d) { state.day = d; renderPlan(); }
 function moveItemPos(id, dir) {
@@ -1079,11 +1080,14 @@ async function doDuplicate(id) {
 }
 
 /* ---------- 予定・移動の編集 ---------- */
+/* 追加モーダルで現在開いている種別（v2.20 の種別切替用。編集時は null） */
+let newItemKind = null;
 function openItemEditor(id, kind) {
   const t = getTrip(state.tripId);
   if (!guardEdit(t)) return;
   const it = id ? t.data.items.find(i => i.id === id) : null;
   const k = it ? it.kind : (kind || 'stay');
+  newItemKind = it ? null : k;
   const dkey = 'item-new-' + k;
   const dv = (fid, fallback) => it ? fallback : draftVal(dkey, fid, fallback);
   const catOpts = CATEGORIES.map(c => '<option value="' + c + '"' + ((it ? it.category : draftVal(dkey, 'f-cat', '')) === c ? ' selected' : '') + '>' + c + '</option>').join('');
@@ -1117,6 +1121,10 @@ function openItemEditor(id, kind) {
       '</div>';
   }
   openModal(modalHead((it ? '編集' : (k === 'stay' ? '予定を追加' : '移動を追加')) + '（' + fmtDate(state.day) + '）') +
+    /* v2.20：追加時はモーダル先頭に種別切替（予定／移動）を置き、その場で切り替えられるようにする */
+    (it ? '' : '<div class="subtabs" role="tablist" aria-label="種別">' +
+      '<button type="button" class="subtab' + (k === 'stay' ? ' active' : '') + '" onclick="switchItemKind(\'stay\')">予定</button>' +
+      '<button type="button" class="subtab' + (k === 'move' ? ' active' : '') + '" onclick="switchItemKind(\'move\')">移動</button></div>') +
     '<div class="form-err" id="err-item"></div>' + fields +
     '<div class="row2"><div><label class="f">費用（円）</label><input type="number" id="f-cost" min="0" inputmode="numeric" value="' + dv('f-cost', it ? (it.cost || 0) : 0) + '"></div>' +
     '<div><label class="f">費目</label><select id="f-cat">' + catOpts + '</select></div></div>' +
@@ -1136,6 +1144,22 @@ function openItemEditor(id, kind) {
   markGenreChips();
   toggleFlightFields();
   toggleSplitWithWrap();
+}
+/* 追加モーダルの種別切替（v2.20）：入力中の値を下書きに退避し、共通項目は切替先にも
+   引き継いでから、もう一方の種別のフォームを開き直す */
+function switchItemKind(newKind) {
+  if (!newItemKind || newKind === newItemKind) return;
+  captureDraft('item-new-' + newItemKind,
+    ['f-title', 'f-start', 'f-dur', 'f-cost', 'f-cat', 'f-memo', 'f-genre', 'f-payer', 'f-transport']);
+  const from = drafts['item-new-' + newItemKind] || {};
+  const toKey = 'item-new-' + newKind;
+  const to = Object.assign({}, drafts[toKey]);
+  ['f-title', 'f-start', 'f-dur', 'f-cost', 'f-cat', 'f-memo', 'f-payer'].forEach(id => {
+    if (from[id] != null && from[id] !== '') to[id] = from[id];
+  });
+  if (!to['f-cat']) to['f-cat'] = (newKind === 'move') ? '交通費' : '施設・観光費';
+  drafts[toKey] = to;
+  openItemEditor(null, newKind);
 }
 function markGenreChips() {
   const cur = document.getElementById('f-genre');
@@ -1485,6 +1509,61 @@ function addPlaceToCandidates(i) {
   t.updatedAt = Date.now();
   save();
   showToast('「' + (r.name || '') + '」を候補リストに入れました');
+}
+
+/* ---------- AI おすすめ（v2.20、サーバーに GROQ_API_KEY があるときだけ） ---------- */
+let aiSpots = [];
+let aiSpotsTripId = null;
+let aiLoading = false;
+function aiEnabled() { return !!appConfig.aiEnabled; }
+function aiRecommendHtml(t) {
+  if (!aiEnabled()) return '';
+  let h = '<div class="card"><h2 class="sec" style="margin-top:0">AI おすすめ</h2>' +
+    '<div class="trip-meta">目的地と今の予定をもとに、AI が行ってみたいスポットを提案します。</div>' +
+    '<button class="btn block" onclick="fetchAiRecommend()"' + (aiLoading ? ' disabled' : '') + '>' + (aiLoading ? '考え中…' : 'AIにおすすめを聞く') + '</button>';
+  if (aiSpotsTripId === t.id && aiSpots.length) {
+    h += aiSpots.map((s, i) =>
+      '<div class="pack-item"><div class="nm">' + esc(s.name) + '<div class="memo">' + esc(s.reason) + '</div></div>' +
+      (canEditTrip(t)
+        ? (s.added
+          ? '<span class="tag">追加済み</span>'
+          : '<button class="btn ghost small" onclick="addAiSpotToCandidates(' + i + ')">候補に追加</button>')
+        : '') + '</div>').join('');
+  }
+  h += '</div>';
+  return h;
+}
+async function fetchAiRecommend() {
+  const t = getTrip(state.tripId); if (!t) return;
+  if (aiLoading) return;
+  aiLoading = true;
+  renderPlan();
+  try {
+    const res = await apiFetch('/api/ai/recommend', { method: 'POST', body: JSON.stringify({ tripId: t.id }) });
+    const b = await res.json().catch(() => ({}));
+    if (!res.ok) { showToast(b.error || 'おすすめを取得できませんでした', true); return; }
+    aiSpots = (b.spots || []).map(s => ({ name: s.name || '', reason: s.reason || '', added: false }));
+    aiSpotsTripId = t.id;
+    if (!aiSpots.length) showToast('おすすめが見つかりませんでした', true);
+  } catch (e) {
+    showToast('サーバーに接続できませんでした', true);
+  } finally {
+    aiLoading = false;
+    if (state.tab === 'plan') renderPlan();
+  }
+}
+function addAiSpotToCandidates(i) {
+  const s = aiSpots[i]; if (!s) return;
+  const t = getTrip(state.tripId); if (!t) return;
+  if (!guardEdit(t)) return;
+  if (!Array.isArray(t.data.candidates)) t.data.candidates = [];
+  const c = { id: uid(), tripId: t.id, title: s.name || '', genre: '観光', memo: s.reason || '' };
+  stampEntry(c, true);
+  t.data.candidates.push(c);
+  t.updatedAt = Date.now();
+  s.added = true;
+  save(); renderPlan();
+  showToast('「' + (s.name || '') + '」を候補リストに入れました');
 }
 
 /* ---------- v2.9：予約控え（費用・宿） ---------- */
@@ -1846,16 +1925,18 @@ function renderSettings() {
     '<div class="trip-meta">' + esc(account ? account.nickname : '') + '（' + esc(account ? account.email : '') + '）</div>' +
     '<div class="seg-btns"><button class="btn ghost" onclick="reloadFromServer()">再読み込み</button><button class="btn danger-text" onclick="askLogout()">ログアウト</button></div></div>' +
     ((account && account.isAdmin) ? '<div class="card"><h2 class="sec" style="margin-top:0">管理者</h2>' +
-      '<div class="trip-meta">ユーザーと旅行の一覧確認、アカウントの停止・復帰ができます。</div>' +
-      '<button class="btn ghost block" onclick="openAdmin()">管理画面を開く</button></div>' : '') +
+      '<div class="trip-meta">管理画面は VPN（Tailscale）接続時の専用ページに移りました。ユーザーと旅行の一覧確認、アカウントの停止・復帰、パスワード再設定リンクの発行は、VPN に接続した端末から管理ページを開いて行ってください。このアプリ内や通常の公開 URL からは開けません。</div></div>' : '') +
     notifyCardHtml() +
+    '<div class="card"><h2 class="sec" style="margin-top:0">お問い合わせ</h2>' +
+    '<div class="trip-meta">不具合の報告やご要望はこちらから送れます。返信はこの画面で確認できます（メール通知はありません）。</div>' +
+    '<button class="btn ghost block" onclick="openInquiries()">お問い合わせを開く</button></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">データ管理</h2>' +
     '<div class="trip-meta">旅行データはサーバーに保存されています。エクスポートは現在のサーバーデータから生成します。インポートした旅行は新しい旅行として追加されます。</div>' +
     '<button class="btn ghost block" onclick="exportData()">エクスポート（JSON）</button>' +
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.19<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索（Yahoo!ローカルサーチ／Google Places、サーバー設定時）・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理者画面（サーバー設定時）／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
+    '<div class="trip-meta">TabiLog v2.20<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索（Yahoo!ローカルサーチ／Google Places、サーバー設定時）・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理画面（VPN専用ページ）／お問い合わせ／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
     '<div style="margin-top:10px;font-size:13px"><a href="privacy" style="color:var(--accent-dark)">プライバシーポリシー</a></div></div>';
 }
 async function reloadFromServer() {
@@ -1874,110 +1955,120 @@ function askLogout() {
     onOk: () => { clearAuth(); setSaveState('idle'); state.tripId = null; renderAuth('login'); }
   });
 }
-/* ---------- 管理画面（v2.14、isAdmin のときだけ設定から開ける） ---------- */
-function openAdmin() { state.tab = 'admin'; render(); }
+
+/* ---------- お問い合わせ（v2.20、アプリ内のみ・メール通知なし） ---------- */
+let inquiryViewId = null;
+function openInquiries() { inquiryViewId = null; state.tab = 'inquiries'; render(); }
 function backToSettings() { state.tab = 'settings'; render(); }
-function fmtDateTime(ts) {
+function fmtTs(ts) {
   if (!ts) return '';
   const d = new Date(ts * 1000);
-  return d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate();
+  const p = n => (n < 10 ? '0' : '') + n;
+  return d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate() + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
 }
-function renderAdmin() {
+function inquiryStatusTag(st) {
+  if (st === 'open') return '<span class="tag stop">未対応</span>';
+  if (st === 'answered') return '<span class="tag">返信あり</span>';
+  return '<span class="tag">終了</span>';
+}
+function renderInquiries() {
+  if (inquiryViewId) { renderInquiryThread(inquiryViewId); return; }
   view.innerHTML = '<div class="back-row"><button class="back-link" onclick="backToSettings()">' + icon('chevL', 18) + '設定に戻る</button></div>' +
-    '<div class="page-title">管理画面</div>' +
-    '<div id="admin-body"><div class="loading-wrap">読み込み中</div></div>';
-  loadAdmin();
+    '<div class="page-title">お問い合わせ</div>' +
+    '<button class="btn block" onclick="openNewInquiry()">新しいお問い合わせ</button>' +
+    '<div id="inq-body" style="margin-top:14px"><div class="loading-wrap">読み込み中</div></div>';
+  loadInquiryList();
 }
-async function loadAdmin() {
-  const body = document.getElementById('admin-body');
+async function loadInquiryList() {
+  const body = document.getElementById('inq-body');
   if (!body) return;
   try {
-    const rs = await Promise.all([apiFetch('/api/admin/overview'), apiFetch('/api/admin/users'), apiFetch('/api/admin/trips')]);
-    if (rs.some(r => r.status === 403)) {
-      showToast('管理者のみ利用できます', true);
-      backToSettings();
+    const res = await apiFetch('/api/inquiries');
+    if (!res.ok) throw new Error('fetch failed');
+    const data = await res.json();
+    const list = data.inquiries || [];
+    const b = document.getElementById('inq-body');
+    if (!b) return;
+    if (!list.length) {
+      b.innerHTML = '<div class="empty">まだお問い合わせはありません。<br>不具合の報告やご要望があれば上のボタンから送ってください。</div>';
       return;
     }
-    if (rs.some(r => !r.ok)) throw new Error('admin fetch failed');
-    const ov = await rs[0].json();
-    const us = await rs[1].json();
-    const tr = await rs[2].json();
-    paintAdmin(ov, us.users || [], tr.trips || []);
+    b.innerHTML = '<div class="card">' + list.map(q =>
+      '<div class="member-row tap" style="cursor:pointer" onclick="openInquiryThread(\'' + q.id + '\')"><div class="who">' +
+      '<div class="nm">' + esc(String(q.body || '').split('\n')[0] || '（本文なし）') + inquiryStatusTag(q.status) + '</div>' +
+      '<div class="em">' + fmtTs(q.createdAt) + ' ・ 返信 ' + (q.replyCount || 0) + '件</div></div></div>'
+    ).join('') + '</div>';
   } catch (e) {
-    const b = document.getElementById('admin-body');
-    if (b) b.innerHTML = '<div class="empty">読み込めませんでした。通信環境を確認してください。<br><button class="btn" onclick="loadAdmin()">再試行</button></div>';
+    const b = document.getElementById('inq-body');
+    if (b) b.innerHTML = '<div class="empty">読み込めませんでした。通信環境を確認してください。<br><button class="btn" onclick="loadInquiryList()">再試行</button></div>';
   }
 }
-function paintAdmin(ov, users, trips) {
-  const body = document.getElementById('admin-body');
-  if (!body) return;
-  let h = '<div class="card"><h2 class="sec" style="margin-top:0">概要</h2><div class="admin-stats">' +
-    '<div class="stat"><div class="stat-num">' + (ov.users || 0) + '</div><div class="stat-label">ユーザー</div></div>' +
-    '<div class="stat"><div class="stat-num">' + (ov.trips || 0) + '</div><div class="stat-label">旅行</div></div>' +
-    '<div class="stat"><div class="stat-num">' + (ov.members || 0) + '</div><div class="stat-label">共有メンバー</div></div>' +
-    '<div class="stat"><div class="stat-num">' + (ov.suspendedUsers || 0) + '</div><div class="stat-label">停止中ユーザー</div></div>' +
-    '</div></div>';
-  h += '<div class="card"><h2 class="sec" style="margin-top:0">ユーザー<span class="count-badge">' + users.length + '人</span></h2>';
-  if (!users.length) h += '<div class="trip-meta">ユーザーがいません。</div>';
-  users.forEach(u => {
-    const isSelf = account && u.id === account.id;
-    h += '<div class="member-row"><div class="who">' +
-      '<div class="nm">' + esc(u.name || '') +
-      (u.suspended ? '<span class="tag stop">停止中</span>' : '') +
-      (u.isAdmin ? '<span class="tag">管理者</span>' : '') +
-      (isSelf ? '<span class="tag">自分</span>' : '') + '</div>' +
-      '<div class="em">' + esc(u.email || '') + '</div>' +
-      '<div class="em">登録 ' + fmtDateTime(u.createdAt) + ' ・ 旅行 ' + (u.tripCount || 0) + '件</div></div>';
-    h += '<button class="btn ghost small" onclick="issueAdminResetLink(\'' + u.id + '\')">再設定リンク</button>';
-    if (!isSelf && !u.isAdmin) {
-      h += u.suspended
-        ? '<button class="btn ghost small" onclick="askToggleSuspend(\'' + u.id + '\', false)">復帰</button>'
-        : '<button class="btn ghost small danger-text" onclick="askToggleSuspend(\'' + u.id + '\', true)">停止</button>';
-    }
-    h += '</div>';
-  });
-  h += '</div>';
-  h += '<div class="card"><h2 class="sec" style="margin-top:0">旅行<span class="count-badge">' + trips.length + '件</span></h2>';
-  if (!trips.length) h += '<div class="trip-meta">旅行がありません。</div>';
-  trips.forEach(t => {
-    h += '<div class="member-row"><div class="who">' +
-      '<div class="nm">' + esc(t.title || '無題の旅行') + '</div>' +
-      '<div class="em">' + esc(t.ownerEmail || '') + ' ・ メンバー ' + (t.memberCount || 0) + '人 ・ 更新 ' + fmtDateTime(t.updatedAt) + '</div></div></div>';
-  });
-  h += '</div>';
-  body.innerHTML = h;
+function openInquiryThread(id) { inquiryViewId = id; renderInquiries(); }
+function backToInquiries() { inquiryViewId = null; renderInquiries(); }
+function renderInquiryThread(id) {
+  view.innerHTML = '<div class="back-row"><button class="back-link" onclick="backToInquiries()">' + icon('chevL', 18) + 'お問い合わせ一覧に戻る</button></div>' +
+    '<div class="page-title">お問い合わせ</div>' +
+    '<div id="inq-thread"><div class="loading-wrap">読み込み中</div></div>';
+  loadInquiryThread(id);
 }
-let adminResetUrl = '';
-async function issueAdminResetLink(userId) {
+function inquiryMsgHtml(who, at, body) {
+  return '<div class="inq-msg"><div class="who-line">' + esc(who) + ' ・ ' + fmtTs(at) + '</div>' +
+    '<div class="body">' + esc(body) + '</div></div>';
+}
+async function loadInquiryThread(id) {
   try {
-    const res = await apiFetch('/api/admin/users/' + encodeURIComponent(userId) + '/reset-link', { method: 'POST', body: JSON.stringify({}) });
-    const b = await res.json().catch(() => ({}));
-    if (!res.ok) { showToast(b.error || 'リンクを発行できませんでした', true); return; }
-    adminResetUrl = b.url || '';
-    openModal(modalHead('パスワード再設定リンク') +
-      '<div class="body-text"><p>' + esc(b.email || '') + ' 用の再設定リンクです。有効期限は30分で、1回だけ使えます。本人にだけ渡してください。</p></div>' +
-      '<input type="text" readonly value="' + esc(adminResetUrl) + '" onclick="this.select()" aria-label="再設定リンクのURL">' +
-      '<div class="actions"><button class="btn ghost" onclick="closeModal()">閉じる</button>' +
-      '<button class="btn" onclick="copyTextValue(adminResetUrl)">コピー</button></div>');
-  } catch (e) { showToast('サーバーに接続できませんでした', true); }
+    const res = await apiFetch('/api/inquiries/' + encodeURIComponent(id));
+    if (!res.ok) throw new Error('fetch failed');
+    const data = await res.json();
+    const el = document.getElementById('inq-thread');
+    if (!el) return;
+    const q = data.inquiry;
+    const replies = data.replies || [];
+    let h = '<div class="card">' + inquiryMsgHtml('自分', q.createdAt, q.body);
+    replies.forEach(rp => { h += inquiryMsgHtml(rp.isAdmin ? '管理者' : '自分', rp.createdAt, rp.body); });
+    h += '</div>';
+    h += '<div class="card"><h2 class="sec" style="margin-top:0">返信する ' + inquiryStatusTag(q.status) + '</h2>' +
+      '<textarea id="inq-reply-body" placeholder="追加で伝えたいこと"></textarea>' +
+      '<div class="form-err" id="err-inq-reply"></div>' +
+      '<button class="btn block" onclick="sendInquiryReply(\'' + q.id + '\')">返信を送信</button></div>';
+    el.innerHTML = h;
+  } catch (e) {
+    const el = document.getElementById('inq-thread');
+    if (el) el.innerHTML = '<div class="empty">読み込めませんでした。通信環境を確認してください。<br><button class="btn" onclick="loadInquiryThread(\'' + id + '\')">再試行</button></div>';
+  }
 }
-function askToggleSuspend(userId, suspend) {
-  /* 対象ユーザーの表示名は現在の管理画面の行から引く（確認文用） */
-  confirmModal({
-    title: suspend ? 'アカウントを停止' : 'アカウントを復帰',
-    okLabel: suspend ? '停止する' : '復帰する',
-    danger: suspend,
-    body: suspend
-      ? 'このユーザーはログインも API の利用もできなくなります。旅行データは削除されません。'
-      : 'このユーザーが再びログインして利用できるようになります。',
-    onOk: async () => {
-      const res = await apiFetch('/api/admin/users/' + encodeURIComponent(userId) + '/suspend', { method: 'POST', body: JSON.stringify({ suspended: suspend }) });
-      const b = await res.json().catch(() => ({}));
-      if (!res.ok) { showToast(b.error || '操作できませんでした', true); return; }
-      showToast(suspend ? 'アカウントを停止しました' : 'アカウントを復帰しました');
-      if (state.tab === 'admin') loadAdmin();
-    }
-  });
+function openNewInquiry() {
+  openModal(modalHead('新しいお問い合わせ') +
+    '<div class="body-text"><p>不具合の報告やご要望を送れます。返信はお問い合わせ画面で確認できます（メール通知はありません）。</p></div>' +
+    '<label class="f">内容<span class="req">*</span></label><textarea id="iq-body" placeholder="例：◯◯の画面で△△ができません"></textarea>' +
+    '<div class="form-err" id="err-iq"></div>' +
+    '<div class="actions"><button class="btn ghost" onclick="closeModal()">キャンセル</button><button class="btn" onclick="sendNewInquiry()">送信する</button></div>');
+}
+async function sendNewInquiry() {
+  const body = val('iq-body');
+  setFormErr('err-iq', '');
+  if (!body) { setFormErr('err-iq', '内容を入力してください'); return; }
+  try {
+    const res = await apiFetch('/api/inquiries', { method: 'POST', body: JSON.stringify({ body }) });
+    const b = await res.json().catch(() => ({}));
+    if (!res.ok) { setFormErr('err-iq', b.error || '送信できませんでした'); return; }
+    closeModal();
+    showToast('お問い合わせを送信しました');
+    if (b.inquiry && b.inquiry.id) inquiryViewId = b.inquiry.id;
+    state.tab = 'inquiries'; render();
+  } catch (e) { setFormErr('err-iq', 'サーバーに接続できませんでした'); }
+}
+async function sendInquiryReply(id) {
+  const body = val('inq-reply-body');
+  setFormErr('err-inq-reply', '');
+  if (!body) { setFormErr('err-inq-reply', '返信内容を入力してください'); return; }
+  try {
+    const res = await apiFetch('/api/inquiries/' + encodeURIComponent(id) + '/replies', { method: 'POST', body: JSON.stringify({ body }) });
+    const b = await res.json().catch(() => ({}));
+    if (!res.ok) { setFormErr('err-inq-reply', b.error || '送信できませんでした'); return; }
+    showToast('返信を送信しました');
+    loadInquiryThread(id);
+  } catch (e) { setFormErr('err-inq-reply', 'サーバーに接続できませんでした'); }
 }
 
 function exportData() {
