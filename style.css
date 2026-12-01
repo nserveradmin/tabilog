@@ -177,6 +177,10 @@ body.noauth .fab{display:none}
 .tl-sub{color:var(--sub);font-size:12.5px;margin-top:2px;line-height:1.55;overflow-wrap:anywhere}
 .tl-memo{color:var(--sub);font-size:12.5px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tl-tools{display:flex;gap:6px;margin-top:4px}
+.tl-hint{font-size:12px;color:var(--sub);margin:0 2px 8px}
+.tl-item{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+.tl.drag-on .tl-item{transition:transform .16s ease}
+.tl-item.dragging{transition:none;position:relative;z-index:6;background:var(--surface);border-radius:16px;box-shadow:0 12px 26px rgba(15,60,70,.28)}
 .cost{font-weight:700;color:var(--text)}
 
 /* ----- 費用 ----- */

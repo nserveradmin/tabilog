@@ -1,5 +1,5 @@
 'use strict';
-/* TabiLog v2.28 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.29 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps連携（サーバー経由） / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
@@ -989,6 +989,7 @@ function renderPlanSchedule(t, editable) {
   h += wxLineHtml(t);
   h += dayToolsHtml(t, editable);
   const items = computeDay(t, state.day);
+  if (editable && items.length >= 2) h += '<div class="tl-hint">予定は長押しでドラッグして並べ替えできます</div>';
   h += '<div class="card tl-card"><div class="tl">';
   if (!items.length) {
     h += '<div class="empty">この日の予定はまだありません。' + (editable ? '<br>下のボタンから予定を追加してください。' : '') + '</div>';
@@ -1003,14 +1004,14 @@ function renderPlanSchedule(t, editable) {
       '<button class="icon-btn" title="上へ移動" onclick="event.stopPropagation();moveItemPos(\'' + it.id + '\',-1)">' + icon('chevU', 18) + '</button>' +
       '<button class="icon-btn" title="下へ移動" onclick="event.stopPropagation();moveItemPos(\'' + it.id + '\',1)">' + icon('chevD', 18) + '</button></div>' : '';
     if (it.kind === 'move') {
-      h += '<div class="tl-item"><div class="tl-time"><div class="arr">' + fmtMin(it._start) + '</div><div>' + fmtMin(it._end) + '</div></div>' +
+      h += '<div class="tl-item"' + (editable ? ' data-drag-id="' + it.id + '"' : '') + '><div class="tl-time"><div class="arr">' + fmtMin(it._start) + '</div><div>' + fmtMin(it._end) + '</div></div>' +
         '<div class="tl-rail move"><i></i></div>' +
         '<div class="tl-body move' + stateCls + '" onclick="openItemEditor(\'' + it.id + '\')"><div class="tl-title">移動 ・ ' + esc(it.transport || '電車') +
         (it.startMin != null ? '<span class="tag">固定</span>' : '') + (it.durAuto ? '<span class="tag">自動取得</span>' : '') + '</div>' +
         '<div class="tl-sub">' + (it.title ? esc(it.title) + ' ／ ' : '') + '所要 ' + (it.travelMin || 0) + '分' + (it.distanceKm ? ' ／ 約' + it.distanceKm + 'km' : '') + (it.cost ? ' ／ ' + yen(it.cost) : '') + (it.cost && it.payer ? '（' + esc(it.payer) + '払い）' : '') + (it.flightNo ? ' ／ ' + esc(it.flightNo) : '') + skipNote + attr + '</div>' +
         (it.memo || it.flightInfo ? '<div class="tl-memo">' + esc(it.flightInfo || it.memo) + '</div>' : '') + tools + '</div></div>';
     } else {
-      h += '<div class="tl-item"><div class="tl-time"><div class="arr">' + fmtMin(it._start) + '</div><div>' + fmtMin(it._end) + '</div></div>' +
+      h += '<div class="tl-item"' + (editable ? ' data-drag-id="' + it.id + '"' : '') + '><div class="tl-time"><div class="arr">' + fmtMin(it._start) + '</div><div>' + fmtMin(it._end) + '</div></div>' +
         '<div class="tl-rail"><i></i></div>' +
         '<div class="tl-body' + stateCls + '" onclick="openItemEditor(\'' + it.id + '\')"><div class="tl-title"><span class="genre-ico">' + icon(genreIcon(it), 16) + '</span>' + esc(it.title || '予定') + (it.startMin != null ? '<span class="tag">固定</span>' : '') + '</div>' +
         '<div class="tl-sub">' + genreOf(it) + ' ／ 滞在 ' + (it.stayMin || 0) + '分' + (it.cost ? ' ／ ' + yen(it.cost) : '') + (it.cost && it.payer ? '（' + esc(it.payer) + '払い）' : '') + skipNote + attr + '</div>' +
@@ -1137,6 +1138,109 @@ function moveItemPos(id, dir) {
   t.updatedAt = Date.now();
   save(); renderPlan();
 }
+/* v2.29：タイムラインの長押しドラッグ並べ替え。表示順は items 配列の並びそのもの（moveItemPos と同じ） */
+function reorderDayItem(id, toPos) {
+  const t = getTrip(state.tripId); if (!t) return false;
+  if (!guardEdit(t)) return false;
+  const arr = t.data.items;
+  const dayList = arr.filter(x => x.date === state.day);
+  const from = dayList.findIndex(x => x.id === id);
+  if (from < 0 || toPos < 0 || toPos >= dayList.length || from === toPos) return false;
+  const it = arr.splice(arr.indexOf(dayList[from]), 1)[0];
+  const rest = arr.filter(x => x.date === state.day);
+  let insertAt;
+  if (toPos >= rest.length) insertAt = rest.length ? arr.indexOf(rest[rest.length - 1]) + 1 : arr.length;
+  else insertAt = arr.indexOf(rest[toPos]);
+  arr.splice(insertAt, 0, it);
+  t.updatedAt = Date.now();
+  save(); renderPlan();
+  return true;
+}
+
+let tlDrag = null;
+let tlClickGuardUntil = 0;
+function onTlPointerDown(e) {
+  if (tlDrag) return;
+  if (e.button != null && e.button !== 0) return;
+  if (!e.target || !e.target.closest) return;
+  const itemEl = e.target.closest('.tl-item[data-drag-id]');
+  if (!itemEl) return;
+  if (e.target.closest('button, a, input, select, textarea')) return;
+  const t = getTrip(state.tripId); if (!t || !canEditTrip(t)) return;
+  tlDrag = { id: itemEl.getAttribute('data-drag-id'), el: itemEl, startX: e.clientX, startY: e.clientY, active: false, from: 0, shift: 0, timer: setTimeout(tlDragActivate, 350) };
+}
+function tlDragActivate() {
+  if (!tlDrag || tlDrag.active) return;
+  const el = tlDrag.el;
+  if (!el.isConnected) { tlDrag = null; return; }
+  tlDrag.active = true;
+  tlDrag.from = Array.prototype.indexOf.call(el.parentElement.children, el);
+  el.classList.add('dragging');
+  el.parentElement.classList.add('drag-on');
+  try { if (navigator.vibrate) navigator.vibrate(15); } catch (err) {}
+}
+function onTlPointerMove(e) {
+  if (!tlDrag) return;
+  if (!tlDrag.active) {
+    if (Math.abs(e.clientX - tlDrag.startX) > 10 || Math.abs(e.clientY - tlDrag.startY) > 10) { clearTimeout(tlDrag.timer); tlDrag = null; }
+    return;
+  }
+  const el = tlDrag.el;
+  if (!el.isConnected) { tlDrag = null; return; }
+  e.preventDefault();
+  const dy = e.clientY - tlDrag.startY;
+  el.style.transform = 'translateY(' + (dy - tlDrag.shift) + 'px)';
+  let guard = 0;
+  while (guard++ < 60) {
+    const sibs = Array.prototype.slice.call(el.parentElement.querySelectorAll('.tl-item'));
+    const cur = sibs.indexOf(el);
+    if (cur < 0) break;
+    const next = sibs[cur + 1], prev = sibs[cur - 1];
+    let swapped = false;
+    if (next) {
+      const r = next.getBoundingClientRect();
+      if (e.clientY > r.top + r.height / 2) {
+        tlDrag.shift += next.offsetHeight + Math.max(0, next.offsetTop - (el.offsetTop + el.offsetHeight));
+        el.parentElement.insertBefore(el, next.nextSibling);
+        swapped = true;
+      }
+    }
+    if (!swapped && prev) {
+      const r = prev.getBoundingClientRect();
+      if (e.clientY < r.top + r.height / 2) {
+        tlDrag.shift -= prev.offsetHeight + Math.max(0, el.offsetTop - (prev.offsetTop + prev.offsetHeight));
+        el.parentElement.insertBefore(el, prev);
+        swapped = true;
+      }
+    }
+    if (!swapped) break;
+    el.style.transform = 'translateY(' + (dy - tlDrag.shift) + 'px)';
+  }
+}
+function onTlPointerUp() {
+  if (!tlDrag) return;
+  clearTimeout(tlDrag.timer);
+  const d = tlDrag; tlDrag = null;
+  if (!d.active) return;
+  tlClickGuardUntil = Date.now() + 400;
+  const el = d.el;
+  el.classList.remove('dragging');
+  el.style.transform = '';
+  if (el.parentElement) {
+    el.parentElement.classList.remove('drag-on');
+    const sibs = Array.prototype.slice.call(el.parentElement.querySelectorAll('.tl-item'));
+    const to = sibs.indexOf(el);
+    if (to >= 0 && to !== d.from) reorderDayItem(d.id, to);
+  }
+}
+document.addEventListener('pointerdown', onTlPointerDown);
+document.addEventListener('pointermove', onTlPointerMove, { passive: false });
+document.addEventListener('pointerup', onTlPointerUp);
+document.addEventListener('pointercancel', onTlPointerUp);
+document.addEventListener('touchmove', function (e) { if (tlDrag && tlDrag.active) e.preventDefault(); }, { passive: false });
+document.addEventListener('contextmenu', function (e) { if (tlDrag && e.target && e.target.closest && e.target.closest('.tl-item')) e.preventDefault(); });
+document.addEventListener('click', function (e) { if (Date.now() < tlClickGuardUntil) { e.preventDefault(); e.stopPropagation(); tlClickGuardUntil = 0; } }, true);
+
 function nextBannerHtml(t) {
   if (state.day !== todayStr()) return '';
   const now = new Date();
@@ -2310,7 +2414,7 @@ function renderSettings() {
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.28<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索（Yahoo!ローカルサーチ／Google Places、サーバー設定時）・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理画面（VPN専用ページ）／お問い合わせ／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
+    '<div class="trip-meta">TabiLog v2.29<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索（Yahoo!ローカルサーチ／Google Places、サーバー設定時）・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理画面（VPN専用ページ）／お問い合わせ／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
     '<div style="margin-top:10px;font-size:13px"><a href="privacy" style="color:var(--accent-dark)">プライバシーポリシー</a></div></div>';
 }
 async function reloadFromServer() {
