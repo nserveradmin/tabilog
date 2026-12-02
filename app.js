@@ -1,5 +1,5 @@
 'use strict';
-/* TabiLog v2.30 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
+/* TabiLog v2.31 - 旅行計画・管理アプリ（ログイン必須・サーバー保存）
    仕様: 旅行CRUD / 予定と移動の分離 / 時刻の自動計算（手動時刻は保護）/
          費用・予算集計 / 持ち物チェック / 宿泊 / 天気 / 印刷 /
          Google Maps連携（サーバー経由） / 共有 / 通知 / 遅延時の調整提案 / 航空便情報 */
@@ -995,7 +995,14 @@ function renderPlanSchedule(t, editable) {
     h += '<div class="empty">この日の予定はまだありません。' + (editable ? '<br>下のボタンから予定を追加してください。' : '') + '</div>';
   }
   const sharedTl = isSharedTrip(t);
-  items.forEach(it => {
+  items.forEach((it, idx) => {
+    /* v2.31：バッファ警告。固定時刻の予定は、前の予定の終了との間が狭い／重なるときに知らせる */
+    let warnHtml = '';
+    if (idx > 0 && it.startMin != null) {
+      const gap = it._start - items[idx - 1]._end;
+      if (gap < 0) warnHtml = '<div class="tl-warn">前の予定と時間が重なっています</div>';
+      else if (gap < 15) warnHtml = '<div class="tl-warn">前の予定との間が' + gap + '分しかありません</div>';
+    }
     const stateCls = it.done ? ' is-done' : (it.skipped ? ' is-skipped' : '');
     const attr = (sharedTl && it.byName) ? ' <span class="attr">' + esc(it.byName) + '</span>' : '';
     const skipNote = it.skipped ? ' ／ スキップ' : '';
@@ -1009,13 +1016,13 @@ function renderPlanSchedule(t, editable) {
         '<div class="tl-body move' + stateCls + '" onclick="openItemEditor(\'' + it.id + '\')"><div class="tl-title">移動 ・ ' + esc(it.transport || '電車') +
         (it.startMin != null ? '<span class="tag">固定</span>' : '') + (it.durAuto ? '<span class="tag">自動取得</span>' : '') + '</div>' +
         '<div class="tl-sub">' + (it.title ? esc(it.title) + ' ／ ' : '') + '所要 ' + (it.travelMin || 0) + '分' + (it.distanceKm ? ' ／ 約' + it.distanceKm + 'km' : '') + (it.cost ? ' ／ ' + yen(it.cost) : '') + (it.cost && it.payer ? '（' + esc(it.payer) + '払い）' : '') + (it.flightNo ? ' ／ ' + esc(it.flightNo) : '') + skipNote + attr + '</div>' +
-        (it.memo || it.flightInfo ? '<div class="tl-memo">' + esc(it.flightInfo || it.memo) + '</div>' : '') + tools + '</div></div>';
+        (it.memo || it.flightInfo ? '<div class="tl-memo">' + esc(it.flightInfo || it.memo) + '</div>' : '') + warnHtml + tools + '</div></div>';
     } else {
       h += '<div class="tl-item"' + (editable ? ' data-drag-id="' + it.id + '"' : '') + '><div class="tl-time"><div class="arr">' + fmtMin(it._start) + '</div><div>' + fmtMin(it._end) + '</div></div>' +
         '<div class="tl-rail"><i></i></div>' +
         '<div class="tl-body' + stateCls + '" onclick="openItemEditor(\'' + it.id + '\')"><div class="tl-title"><span class="genre-ico">' + icon(genreIcon(it), 16) + '</span>' + esc(it.title || '予定') + (it.startMin != null ? '<span class="tag">固定</span>' : '') + '</div>' +
         '<div class="tl-sub">' + genreOf(it) + ' ／ 滞在 ' + (it.stayMin || 0) + '分' + (it.cost ? ' ／ ' + yen(it.cost) : '') + (it.cost && it.payer ? '（' + esc(it.payer) + '払い）' : '') + skipNote + attr + '</div>' +
-        (it.memo ? '<div class="tl-memo">' + esc(it.memo) + '</div>' : '') + tools + '</div></div>';
+        (it.memo ? '<div class="tl-memo">' + esc(it.memo) + '</div>' : '') + warnHtml + tools + '</div></div>';
     }
   });
   h += '</div></div>';
@@ -2414,7 +2421,7 @@ function renderSettings() {
     '<label class="btn ghost block" style="margin-top:10px">インポート（JSON）<input type="file" accept="application/json" style="display:none" onchange="importData(this)"></label>' +
     '<div class="progress-note" id="import-result"></div></div>' +
     '<div class="card"><h2 class="sec" style="margin-top:0">アプリ情報</h2>' +
-    '<div class="trip-meta">TabiLog v2.30<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索（Yahoo!ローカルサーチ／Google Places、サーバー設定時）・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理画面（VPN専用ページ）／お問い合わせ／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
+    '<div class="trip-meta">TabiLog v2.31<br>旅行管理／スケジュール（予定・移動の分離、時刻の自動計算、予定のジャンル、完了・スキップ、代替案メモ）／費用・予算／割り勘・精算（対象者の個別選択つき）／持ち物（テンプレート付き）／宿泊施設／予約控え／候補リスト／天気（Open-Meteo）／計画表の印刷／スポット検索（Yahoo!ローカルサーチ／Google Places、サーバー設定時）・所要時間の自動取得（サーバー設定時）／電車の経路・所要時間・乗り換え・運賃（NAVITIME、サーバー設定時）／航空便情報（サーバー設定時）／アカウント・共有（メール招待・招待リンク・LINE共有、オーナー/管理者/編集者/閲覧者）／旅行の複製／記録・アルバム／更新履歴（簡易）／Googleログイン（サーバー設定時）／通知／遅延時の調整提案／プルトゥリフレッシュ／管理画面（VPN専用ページ）／お問い合わせ／PWA（ホーム画面に追加可能）／本アイコン（favicon・ホーム画面・アプリ内ロゴ）／レスポンシブ対応（広い画面ではサイドバー表示と複数カラムレイアウト）／パスワード再設定（メール送信、または管理者からの再設定リンク）</div>' +
     '<div style="margin-top:10px;font-size:13px"><a href="privacy" style="color:var(--accent-dark)">プライバシーポリシー</a></div></div>';
 }
 async function reloadFromServer() {
@@ -2645,12 +2652,13 @@ async function runImportTrips(payloads, note) {
 
 /* ---------- 共有 ---------- */
 const inviteLinksCache = {};
+const viewLinksCache = {}; /* v2.31：見るだけ公開リンク */
 function openShareModal(tripId) {
   const t = getTrip(tripId); if (!t) return;
   openModal(modalHead('共有') + '<div id="share-box">' + shareBoxInner(t) + '</div>');
   if (!membersCache[t.id]) loadMembers(t);
   const myRole = t.myRole || 'viewer';
-  if (myRole === 'owner' || myRole === 'admin') loadInviteLinks(t);
+  if (myRole === 'owner' || myRole === 'admin') { loadInviteLinks(t); loadViewLinks(t); }
 }
 function shareBoxInner(t) {
   const members = membersCache[t.id];
@@ -2675,6 +2683,7 @@ function shareBoxInner(t) {
       '<button class="btn block" id="inv-btn" onclick="inviteMember(\'' + t.id + '\')">招待</button>' +
       '<div class="progress-note">相手が TabiLog に登録済みのメールアドレスを指定してください。</div>';
     h += inviteLinksHtml(t);
+    h += viewLinksHtml(t);
   }
   if (myRole !== 'owner') {
     h += '<button class="btn danger-text block" onclick="askLeaveTrip(\'' + t.id + '\')">この旅行から退出する</button>';
@@ -2792,6 +2801,7 @@ function inviteLinksHtml(t) {
       return '<div class="invite-link-row"><div class="il-main"><span class="tag">' + roleLabel(l.role) + '</span>' +
         '<input type="text" readonly value="' + esc(url) + '" onclick="this.select()" aria-label="招待リンクのURL"></div>' +
         '<button class="btn line small" onclick="shareInviteLinkViaLine(\'' + t.id + '\',\'' + esc(url) + '\')">LINEで送る</button>' +
+        '<button class="btn ghost small" onclick="toggleQrBox(this,\'' + esc(url) + '\')">QR</button>' +
         '<button class="btn ghost small" onclick="copyInviteLink(this,\'' + esc(url) + '\')">コピー</button>' +
         '<button class="btn danger-text small" onclick="askRevokeInviteLink(\'' + t.id + '\',\'' + l.token + '\')">失効</button></div>';
     }).join('');
@@ -2885,6 +2895,101 @@ async function createInviteLinkAndShareLine(localId) {
     if (btn) btn.disabled = false;
     if (createBtn) createBtn.disabled = false;
   }
+}
+
+/* v2.31：QRコード表示（qr.js＝qrcode-generator、同梱）。招待リンク・見るだけリンク共用 */
+function toggleQrBox(btn, url) {
+  const row = btn.closest('.invite-link-row');
+  if (!row) return;
+  const old = row.querySelector('.il-qr');
+  if (old) { old.remove(); return; }
+  const box = document.createElement('div');
+  box.className = 'il-qr';
+  try {
+    const qr = qrcode(0, 'M');
+    qr.addData(url);
+    qr.make();
+    box.innerHTML = qr.createSvgTag(5, 10);
+  } catch (e) {
+    box.innerHTML = '<div class="progress-note">QRコードを生成できませんでした</div>';
+  }
+  row.appendChild(box);
+}
+
+/* ---------- 見るだけ公開リンク（v2.31） ---------- */
+function viewLinkUrl(token) {
+  return location.origin + serverBase() + '/view#v=' + token;
+}
+function viewLinksHtml(t) {
+  const links = viewLinksCache[t.id];
+  let h = '<div class="divider"><h2 class="sec" style="margin-top:0">見るだけリンク</h2>' +
+    '<div class="trip-meta">ログインなしで計画表だけを見せられるリンクです。費用・予約控え・メンバー情報は含まれません。</div>' +
+    '<div class="ferr" id="err-vl"></div>' +
+    '<button class="btn ghost-accent block" id="vl-btn" onclick="createViewLink(\'' + t.id + '\')">リンクを発行</button>';
+  if (!links) {
+    h += '<div class="progress-note">発行済みリンクを読み込み中…</div>';
+  } else if (!links.length) {
+    h += '<div class="progress-note">発行済みのリンクはありません。</div>';
+  } else {
+    h += links.map(l => {
+      const url = l.url || viewLinkUrl(l.token);
+      return '<div class="invite-link-row"><div class="il-main">' +
+        '<input type="text" readonly value="' + esc(url) + '" onclick="this.select()" aria-label="見るだけリンクのURL"></div>' +
+        '<button class="btn ghost small" onclick="toggleQrBox(this,\'' + esc(url) + '\')">QR</button>' +
+        '<button class="btn ghost small" onclick="copyInviteLink(this,\'' + esc(url) + '\')">コピー</button>' +
+        '<button class="btn danger-text small" onclick="askRevokeViewLink(\'' + t.id + '\',\'' + l.token + '\')">失効</button></div>';
+    }).join('');
+  }
+  return h + '</div>';
+}
+async function loadViewLinks(t) {
+  if (!authToken) return;
+  try {
+    const res = await apiFetch('/api/trips/' + encodeURIComponent(t.id) + '/view-links');
+    if (!res.ok) { viewLinksCache[t.id] = viewLinksCache[t.id] || []; refreshShareBox(t); return; }
+    const body = await res.json();
+    viewLinksCache[t.id] = body.links || [];
+    refreshShareBox(t);
+  } catch (e) {
+    viewLinksCache[t.id] = viewLinksCache[t.id] || [];
+    refreshShareBox(t);
+  }
+}
+async function createViewLink(localId) {
+  const t = getTrip(localId); if (!t) return;
+  setErr('err-vl', '');
+  const btn = document.getElementById('vl-btn');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiFetch('/api/trips/' + encodeURIComponent(t.id) + '/view-links', { method: 'POST', body: '{}' });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) { setErr('err-vl', body.error || 'リンクを発行できませんでした'); if (btn) btn.disabled = false; return; }
+    if (!viewLinksCache[t.id]) viewLinksCache[t.id] = [];
+    viewLinksCache[t.id].unshift(body);
+    refreshShareBox(t);
+    showToast('見るだけリンクを発行しました');
+  } catch (e) {
+    setErr('err-vl', 'サーバーに接続できませんでした。通信環境を確認してください');
+    if (btn) btn.disabled = false;
+  }
+}
+function askRevokeViewLink(localId, token) {
+  const t = getTrip(localId); if (!t) return;
+  confirmModal({
+    title: '見るだけリンクを失効', danger: true, okLabel: '失効する',
+    body: 'このリンクを失効します。リンクを知っていても、今後は計画を見られなくなります。',
+    onOk: async () => {
+      try {
+        const res = await apiFetch('/api/trips/' + encodeURIComponent(t.id) + '/view-links/' + encodeURIComponent(token), { method: 'DELETE' });
+        if (!res.ok) { const b = await res.json().catch(() => ({})); showToast(b.error || '失効できませんでした', true); return; }
+        viewLinksCache[t.id] = (viewLinksCache[t.id] || []).filter(l => l.token !== token);
+        openShareModal(t.id);
+        showToast('見るだけリンクを失効しました');
+      } catch (e) {
+        showToast('サーバーに接続できませんでした', true);
+      }
+    }
+  });
 }
 function askRevokeInviteLink(localId, token) {
   const t = getTrip(localId); if (!t) return;
@@ -3017,7 +3122,7 @@ function openPrintView(tripId) {
   const accoms = t.data.accommodations;
   const packs = t.data.packing;
   let h = '<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8"><title>' + esc(t.name) + ' - 旅行計画表</title>' +
-    '<style>body{font-family:sans-serif;color:#26282E;margin:24px}h1{font-size:22px;margin:0 0 4px}h2{font-size:16px;border-bottom:2px solid #15A3B8;padding-bottom:3px;margin:22px 0 8px}.meta{color:#8A8A95;font-size:13px}table{width:100%;border-collapse:collapse;font-size:13.5px}td,th{border-bottom:1px solid #E3E3EA;padding:5px 6px;text-align:left;vertical-align:top}.time{white-space:nowrap;font-weight:700}.move{color:#55565E}.sum td{border:none;padding:2px 6px}button{font-size:14px;padding:8px 16px}@media print{button{display:none}}</style></head><body>' +
+    '<style>@page{size:A4;margin:14mm 12mm 16mm;@bottom-center{content:counter(page) " / " counter(pages);font-size:10px;color:#8A8A95}}body{font-family:sans-serif;color:#26282E;margin:24px;font-size:13px;-webkit-print-color-adjust:exact;print-color-adjust:exact}h1{font-size:21px;margin:0 0 4px}h2{font-size:15px;border-bottom:2px solid #15A3B8;padding-bottom:3px;margin:20px 0 8px;break-after:avoid}.meta{color:#8A8A95;font-size:12.5px}table{width:100%;border-collapse:collapse;font-size:13px}td,th{border-bottom:1px solid #E3E3EA;padding:5px 6px;text-align:left;vertical-align:top}tr{break-inside:avoid}.time{white-space:nowrap;font-weight:700}.move{color:#55565E}.sum td{border:none;padding:2px 6px}.day{break-inside:avoid}button{font-size:14px;padding:8px 16px}@media print{body{margin:0}button{display:none}}</style></head><body>' +
     '<button onclick="window.print()">印刷する</button>' +
     '<h1>' + esc(t.name || '旅行計画') + '</h1><div class="meta">' +
     (t.destination ? '目的地：' + esc(t.destination) + ' ／ ' : '') + (t.start ? '期間：' + fmtDate(t.start) + ' 〜 ' + fmtDate(t.end) : '') +
@@ -3035,12 +3140,13 @@ function openPrintView(tripId) {
   days.forEach(d => {
     const items = computeDay(t, d);
     const exps = t.data.expenses.filter(e => e.date === d);
-    h += '<h2>' + fmtDate(d) + '</h2>';
-    if (!items.length && !exps.length) { h += '<div class="meta">予定なし</div>'; return; }
+    h += '<div class="day"><h2>' + fmtDate(d) + '</h2>';
+    if (!items.length && !exps.length) { h += '<div class="meta">予定なし</div></div>'; return; }
     h += '<table>' + items.map(it => it.kind === 'move'
       ? '<tr class="move"><td class="time">' + fmtMin(it._start) + '〜' + fmtMin(it._end) + '</td><td>移動（' + esc(it.transport || '電車') + '）' + (it.title ? '：' + esc(it.title) : '') + '</td><td>' + (it.travelMin || 0) + '分</td><td>' + (it.cost ? yen(it.cost) : '') + '</td></tr>'
       : '<tr><td class="time">' + fmtMin(it._start) + '〜' + fmtMin(it._end) + '</td><td><b>' + esc(it.title || '予定') + '</b>（' + genreOf(it) + '）' + (it.memo ? '<br><span class="meta">' + esc(it.memo) + '</span>' : '') + '</td><td>滞在' + (it.stayMin || 0) + '分</td><td>' + (it.cost ? yen(it.cost) : '') + '</td></tr>').join('') + '</table>';
     if (exps.length) h += '<div style="font-size:13.5px;margin-top:4px">' + exps.map(e => esc(e.title) + '（' + esc(e.category) + '）' + yen(e.amount)).join(' ／ ') + '</div>';
+    h += '</div>';
   });
   if (packs.length) h += '<h2>持ち物</h2><div style="font-size:13.5px">' + packs.map(p => (p.checked ? '☑ ' : '☐ ') + esc(p.name)).join('　') + '</div>';
   h += '</body></html>';

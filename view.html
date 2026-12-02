@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>旅行計画 | TabiLog</title>
+<style>
+  :root{ --accent:#15A3B8; --text:#26282E; --sub:#8A8A95; --line:#ECECF1; --bg:#F2F2F7; --surface:#FFFFFF; }
+  *{ box-sizing:border-box; }
+  body{ margin:0; background:var(--bg); color:var(--text); font-family:"Optimistic AI VF", system-ui, -apple-system, "Hiragino Kaku Gothic ProN", sans-serif; }
+  .wrap{ max-width:720px; margin:0 auto; padding:20px 14px 40px; }
+  .brand{ font-weight:800; color:var(--accent); font-size:14px; letter-spacing:.04em; margin-bottom:10px; }
+  h1{ font-size:24px; margin:0 0 6px; line-height:1.35; }
+  .meta{ color:var(--sub); font-size:13.5px; line-height:1.7; }
+  .card{ background:var(--surface); border-radius:18px; padding:16px; margin-top:14px; box-shadow:0 2px 10px rgba(30,41,59,.06); }
+  h2{ font-size:16px; margin:0 0 10px; padding-bottom:8px; border-bottom:2px solid var(--accent); }
+  .row{ display:flex; gap:10px; padding:9px 0; border-bottom:1px solid var(--line); }
+  .row:last-child{ border-bottom:none; }
+  .time{ flex:0 0 104px; font-weight:700; font-size:13.5px; white-space:nowrap; }
+  .body{ flex:1; min-width:0; }
+  .title{ font-weight:700; font-size:14.5px; }
+  .title .genre{ font-weight:400; color:var(--sub); font-size:12.5px; margin-left:6px; }
+  .sub{ color:var(--sub); font-size:12.5px; margin-top:2px; line-height:1.6; }
+  .move .title{ font-weight:600; color:#55565E; }
+  .alt{ margin-top:10px; font-size:13px; background:#F7F9FA; border-radius:10px; padding:9px 11px; color:#55565E; line-height:1.6; }
+  .empty{ color:var(--sub); font-size:13.5px; padding:6px 0; }
+  .note{ margin-top:18px; color:var(--sub); font-size:12px; text-align:center; line-height:1.7; }
+  .err{ background:var(--surface); border-radius:18px; padding:28px 18px; margin-top:24px; text-align:center; color:#55565E; font-size:14.5px; line-height:1.8; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand">TabiLog</div>
+  <div id="app"><div class="err">読み込み中…</div></div>
+  <div class="note">このページは TabiLog の「見るだけリンク」で共有された旅行計画です。<br>表示専用のため、編集はできません。</div>
+</div>
+<script>
+(function () {
+  var app = document.getElementById('app');
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function fmtMin(m) {
+    if (m == null || isNaN(m)) return '--:--';
+    m = ((m % 1440) + 1440) % 1440;
+    var h = Math.floor(m / 60), mm = m % 60;
+    return h + ':' + (mm < 10 ? '0' : '') + mm;
+  }
+  function fmtDate(d) {
+    if (!d) return '';
+    var p = String(d).split('-');
+    if (p.length !== 3) return String(d);
+    var dt = new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]));
+    var w = ['日', '月', '火', '水', '木', '金', '土'][dt.getDay()];
+    return Number(p[1]) + '/' + Number(p[2]) + '（' + w + '）';
+  }
+  function fail(msg) {
+    app.innerHTML = '<div class="err">' + esc(msg) + '</div>';
+  }
+  var m = /#v=([\w-]+)/.exec(location.hash || '');
+  if (!m) { fail('リンクが正しくありません。'); return; }
+  var base = location.pathname.replace(/\/view$/, '');
+  fetch(base + '/api/view-links/' + encodeURIComponent(m[1]))
+    .then(function (res) {
+      if (!res.ok) throw new Error('bad');
+      return res.json();
+    })
+    .then(function (t) {
+      var items = Array.isArray(t.items) ? t.items : [];
+      var byDate = {};
+      items.forEach(function (it) { (byDate[it.date] = byDate[it.date] || []).push(it); });
+      var dates = Object.keys(byDate).sort();
+      if (t.start && t.end) {
+        dates = [];
+        var cur = t.start;
+        var guard = 0;
+        while (cur <= t.end && guard++ < 366) {
+          dates.push(cur);
+          var p = cur.split('-');
+          var dt = new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]) + 1);
+          var mm = ('0' + (dt.getMonth() + 1)).slice(-2), dd = ('0' + dt.getDate()).slice(-2);
+          cur = dt.getFullYear() + '-' + mm + '-' + dd;
+        }
+      }
+      var h = '<h1>' + esc(t.name || '旅行計画') + '</h1><div class="meta">' +
+        (t.destination ? '目的地：' + esc(t.destination) + '<br>' : '') +
+        (t.start ? '期間：' + fmtDate(t.start) + ' 〜 ' + fmtDate(t.end) : '') +
+        (t.memo ? '<br>' + esc(t.memo) : '') + '</div>';
+      if (!dates.length) {
+        h += '<div class="card"><div class="empty">日程が未設定です。</div></div>';
+      }
+      dates.forEach(function (d) {
+        var dayItems = byDate[d] || [];
+        var cursor = null;
+        h += '<div class="card"><h2>' + fmtDate(d) + '</h2>';
+        if (!dayItems.length) h += '<div class="empty">予定なし</div>';
+        dayItems.forEach(function (it) {
+          var start = (it.startMin != null) ? Number(it.startMin) : (cursor != null ? cursor : 540);
+          var dur = it.kind === 'move' ? (Number(it.travelMin) || 0) : (Number(it.stayMin) || 0);
+          var end = start + dur;
+          cursor = end;
+          if (it.kind === 'move') {
+            h += '<div class="row move"><div class="time">' + fmtMin(start) + '〜' + fmtMin(end) + '</div>' +
+              '<div class="body"><div class="title">移動 ・ ' + esc(it.transport || '電車') + '</div>' +
+              '<div class="sub">' + (it.title ? esc(it.title) + ' ／ ' : '') + '所要 ' + dur + '分' + (it.distanceKm ? ' ／ 約' + esc(it.distanceKm) + 'km' : '') + '</div>' +
+              (it.memo ? '<div class="sub">' + esc(it.memo) + '</div>' : '') + '</div></div>';
+          } else {
+            h += '<div class="row"><div class="time">' + fmtMin(start) + '〜' + fmtMin(end) + '</div>' +
+              '<div class="body"><div class="title">' + esc(it.title || '予定') + (it.genre ? '<span class="genre">' + esc(it.genre) + '</span>' : '') + '</div>' +
+              '<div class="sub">滞在 ' + dur + '分</div>' +
+              (it.memo ? '<div class="sub">' + esc(it.memo) + '</div>' : '') + '</div></div>';
+          }
+        });
+        var di = (t.dayInfo || {})[d];
+        if (di && di.alt) h += '<div class="alt">代替案：' + esc(di.alt) + '</div>';
+        h += '</div>';
+      });
+      app.innerHTML = h;
+      document.title = (t.name || '旅行計画') + ' | TabiLog';
+    })
+    .catch(function () { fail('リンクが無効か、読み込みに失敗しました。'); });
+})();
+</script>
+</body>
+</html>

@@ -2157,6 +2157,163 @@ func (s *Server) handleRevokeInviteLink(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok"})
 }
 
+
+/* ---------- 見るだけ公開リンク（v2.31） ----------
+   ログインなしで計画表だけを見せられるリンク。費用・支払者・予約情報・
+   メンバー情報・思い出メモは公開データに含めない（publicTripView で選別する） */
+type viewLinkOut struct {
+	Token     string `json:"token"`
+	URL       string `json:"url"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+func (s *Server) viewURL(token string) string {
+	base := strings.TrimSuffix(s.publicBase, "/")
+	if base == "" {
+		return ""
+	}
+	return base + "/view#v=" + token
+}
+
+func (s *Server) handleCreateViewLink(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	tripID := r.PathValue("id")
+	_, role, err := s.tripRole(tripID, uid)
+	if err == sql.ErrNoRows || role == "" {
+		writeErr(w, http.StatusNotFound, "旅行が見つかりません")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if !canManage(role) {
+		writeErr(w, http.StatusForbidden, "見るだけリンクを発行できるのはオーナーと管理者のみです")
+		return
+	}
+	token := randomID("view_")
+	now := time.Now().Unix()
+	if _, err := s.db.Exec(`INSERT INTO view_links(token, trip_id, created_by, created_at, revoked) VALUES(?,?,?,?,0)`,
+		token, tripID, uid, now); err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	writeJSON(w, http.StatusCreated, viewLinkOut{Token: token, URL: s.viewURL(token), CreatedAt: now})
+}
+
+func (s *Server) handleListViewLinks(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	tripID := r.PathValue("id")
+	_, role, err := s.tripRole(tripID, uid)
+	if err == sql.ErrNoRows || role == "" {
+		writeErr(w, http.StatusNotFound, "旅行が見つかりません")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if !canManage(role) {
+		writeErr(w, http.StatusForbidden, "見るだけリンクを表示できるのはオーナーと管理者のみです")
+		return
+	}
+	rows, err := s.db.Query(`SELECT token, created_at FROM view_links WHERE trip_id=? AND revoked=0 ORDER BY created_at DESC`, tripID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	defer rows.Close()
+	links := []viewLinkOut{}
+	for rows.Next() {
+		var l viewLinkOut
+		if err := rows.Scan(&l.Token, &l.CreatedAt); err == nil {
+			l.URL = s.viewURL(l.Token)
+			links = append(links, l)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"links": links})
+}
+
+func (s *Server) handleRevokeViewLink(w http.ResponseWriter, r *http.Request) {
+	uid := userID(r)
+	tripID := r.PathValue("id")
+	token := r.PathValue("token")
+	_, role, err := s.tripRole(tripID, uid)
+	if err == sql.ErrNoRows || role == "" {
+		writeErr(w, http.StatusNotFound, "旅行が見つかりません")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if !canManage(role) {
+		writeErr(w, http.StatusForbidden, "見るだけリンクを失効できるのはオーナーと管理者のみです")
+		return
+	}
+	res, err := s.db.Exec(`UPDATE view_links SET revoked=1 WHERE token=? AND trip_id=? AND revoked=0`, token, tripID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeErr(w, http.StatusNotFound, "見るだけリンクが見つかりません")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok"})
+}
+
+func (s *Server) handlePublicViewLink(w http.ResponseWriter, r *http.Request) {
+	token := r.PathValue("token")
+	var tripID string
+	err := s.db.QueryRow(`SELECT trip_id FROM view_links WHERE token=? AND revoked=0`, token).Scan(&tripID)
+	if err == sql.ErrNoRows {
+		writeErr(w, http.StatusNotFound, "リンクが無効です")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "サーバーエラーが発生しました")
+		return
+	}
+	t, err := s.loadTrip(tripID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "リンクが無効です")
+		return
+	}
+	writeJSON(w, http.StatusOK, publicTripView(t))
+}
+
+/* publicTripView は公開してよい項目だけを抜き出す（費用・支払者・割り勘・
+   予約控え・持ち物・メンバー・思い出メモ・追加者スタンプは含めない） */
+func publicTripView(t *tripOut) map[string]interface{} {
+	var data struct {
+		Items   []map[string]interface{}          `json:"items"`
+		DayInfo map[string]map[string]interface{} `json:"dayInfo"`
+	}
+	_ = json.Unmarshal(t.Data, &data)
+	keep := map[string]bool{"id": true, "date": true, "kind": true, "title": true, "genre": true, "transport": true, "startMin": true, "stayMin": true, "travelMin": true, "distanceKm": true, "memo": true}
+	items := []map[string]interface{}{}
+	for _, it := range data.Items {
+		out := map[string]interface{}{}
+		for k, v := range it {
+			if keep[k] {
+				out[k] = v
+			}
+		}
+		items = append(items, out)
+	}
+	dayInfo := map[string]interface{}{}
+	for d, di := range data.DayInfo {
+		if alt, ok := di["alt"]; ok {
+			dayInfo[d] = map[string]interface{}{"alt": alt}
+		}
+	}
+	return map[string]interface{}{
+		"name": t.Name, "destination": t.Destination, "start": t.Start, "end": t.End, "memo": t.Memo,
+		"items": items, "dayInfo": dayInfo,
+	}
+}
+
 // loadInviteLink は有効な（未失効の）招待リンクを返す。なければ sql.ErrNoRows。
 func (s *Server) loadInviteLink(token string) (tripID, role string, err error) {
 	err = s.db.QueryRow(`SELECT trip_id, role FROM invite_links WHERE token=? AND revoked=0`, token).Scan(&tripID, &role)
@@ -2700,6 +2857,14 @@ func main() {
 		revoked INTEGER NOT NULL DEFAULT 0
 	);
 	CREATE INDEX IF NOT EXISTS idx_invite_trip ON invite_links(trip_id);
+	CREATE TABLE IF NOT EXISTS view_links(
+		token TEXT PRIMARY KEY,
+		trip_id TEXT NOT NULL,
+		created_by TEXT NOT NULL,
+		created_at INTEGER NOT NULL,
+		revoked INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE INDEX IF NOT EXISTS idx_view_trip ON view_links(trip_id);
 	CREATE TABLE IF NOT EXISTS password_resets(
 		id TEXT PRIMARY KEY,
 		user_id TEXT NOT NULL,
@@ -2849,6 +3014,10 @@ func main() {
 	mux.HandleFunc("DELETE /api/trips/{id}/invite-links/{token}", s.auth(s.handleRevokeInviteLink))
 	mux.HandleFunc("GET /api/invite-links/{token}", s.auth(s.handleGetInviteLink))
 	mux.HandleFunc("POST /api/invite-links/{token}/accept", s.auth(s.handleAcceptInviteLink))
+	mux.HandleFunc("POST /api/trips/{id}/view-links", s.auth(s.handleCreateViewLink))
+	mux.HandleFunc("GET /api/trips/{id}/view-links", s.auth(s.handleListViewLinks))
+	mux.HandleFunc("DELETE /api/trips/{id}/view-links/{token}", s.auth(s.handleRevokeViewLink))
+	mux.HandleFunc("GET /api/view-links/{token}", s.handlePublicViewLink)
 	mux.HandleFunc("POST /api/maps/places", s.auth(s.handleMapsPlaces))
 	mux.HandleFunc("POST /api/maps/directions", s.auth(s.handleMapsDirections))
 	mux.HandleFunc("POST /api/maps/geocode", s.auth(s.handleMapsGeocode))
@@ -2890,6 +3059,12 @@ func main() {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		http.ServeFile(w, r, "web/reset.html")
+	})
+	/* 見るだけ公開リンクの閲覧ページ：ログイン不要 */
+	mux.HandleFunc("GET /view", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		http.ServeFile(w, r, "web/view.html")
 	})
 	mux.Handle("GET /", noCache(http.FileServer(http.Dir("web"))))
 

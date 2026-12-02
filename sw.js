@@ -1,14 +1,15 @@
-/* TabiLog サービスワーカー（v2.30）
+/* TabiLog サービスワーカー（v2.31）
    キャッシュするのはアプリ本体（シェル）のみ。旅行データなどの API・認証リクエストは
    常にネットワークへ流し、キャッシュしない。
    画面遷移・静的ファイルは network-first：オンライン時は常に最新を取りに行き、
    デプロイが古いキャッシュに阻まれて固まることを防ぐ。失敗時のみキャッシュで代替する。 */
-const CACHE_NAME = 'tabilog-shell-v2.30';
+const CACHE_NAME = 'tabilog-shell-v2.31';
 const PRECACHE_URLS = [
   './',
   'index.html',
   'style.css',
   'app.js',
+  'qr.js',
   'manifest.webmanifest',
   'favicon.ico',
   'apple-touch-icon.png',
